@@ -40,20 +40,40 @@ sincronizar_hora_celular() {
 sincronizar_hora_celular
 
 # ==========================================
+# SWAP AUTOMÁTICO SEGURO PARA VPS DE POCA RAM
+# ==========================================
+asegurar_swap_vps() {
+    local RAM_MB
+    RAM_MB=$(free -m 2>/dev/null | awk '/^Mem:/{print $2}')
+    if [[ "$RAM_MB" =~ ^[0-9]+$ ]] && [ "$RAM_MB" -le 600 ] && [ ! -f /swapfile ] && [ "$(swapon --show 2>/dev/null | wc -l)" -eq 0 ]; then
+        (fallocate -l 1G /swapfile 2>/dev/null || dd if=/dev/zero of=/swapfile bs=1M count=1024 status=none 2>/dev/null) && \
+        chmod 600 /swapfile && mkswap /swapfile >/dev/null 2>&1 && swapon /swapfile >/dev/null 2>&1 && \
+        (grep -q "/swapfile" /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab) || true
+    fi
+}
+
+# ==========================================
 # BLINDAJE AUTOMÁTICO DE ESTABILIDAD SSHD Y RED
 # ==========================================
 optimizar_sshd_estabilidad() {
-    if [ -f /etc/ssh/sshd_config ] && ! grep -q "^MaxStartups 100:30:200" /etc/ssh/sshd_config 2>/dev/null; then
-        sed -i '/^ClientAliveInterval/d;/^ClientAliveCountMax/d;/^TCPKeepAlive/d;/^MaxStartups/d;/^MaxSessions/d;/^UseDNS/d' /etc/ssh/sshd_config
+    if [ -f /etc/ssh/sshd_config ] && ! grep -q "^# ZERODAY_SSH_V2" /etc/ssh/sshd_config 2>/dev/null; then
+        cp -f /etc/ssh/sshd_config /etc/ssh/sshd_config.zd.bak 2>/dev/null
+        sed -i '/^# ZERODAY_SSH_V2/d;/^ClientAliveInterval/d;/^ClientAliveCountMax/d;/^LoginGraceTime/d;/^TCPKeepAlive/d;/^MaxStartups/d;/^MaxSessions/d;/^UseDNS/d' /etc/ssh/sshd_config
         cat << 'EOF_SSH' >> /etc/ssh/sshd_config
+# ZERODAY_SSH_V2
 TCPKeepAlive yes
-ClientAliveInterval 30
-ClientAliveCountMax 120
+ClientAliveInterval 15
+ClientAliveCountMax 20
+LoginGraceTime 60
 MaxStartups 100:30:200
 MaxSessions 100
 UseDNS no
 EOF_SSH
-        systemctl reload ssh >/dev/null 2>&1 || systemctl reload sshd >/dev/null 2>&1 || systemctl restart ssh >/dev/null 2>&1 || systemctl restart sshd >/dev/null 2>&1
+        if sshd -t >/dev/null 2>&1; then
+            systemctl reload ssh >/dev/null 2>&1 || systemctl reload sshd >/dev/null 2>&1 || systemctl restart ssh >/dev/null 2>&1 || systemctl restart sshd >/dev/null 2>&1
+        else
+            cp -f /etc/ssh/sshd_config.zd.bak /etc/ssh/sshd_config 2>/dev/null
+        fi
     fi
     sysctl -w net.ipv4.tcp_keepalive_time=60 >/dev/null 2>&1
     sysctl -w net.ipv4.tcp_keepalive_intvl=10 >/dev/null 2>&1
@@ -137,7 +157,8 @@ liberar_puerto_fantasma() {
         source /etc/bhttp_btun.conf 2>/dev/null
         if [ "$P_EXT" == "$pt" ]; then
             systemctl stop bhttp >/dev/null 2>&1
-            rm -f /etc/bhttp_btun.conf
+            pkill -9 -f "/usr/local/lib/bhttp/bhttp-server.py" >/dev/null 2>&1
+            sed -i 's/^P_EXT=.*/P_EXT=N\/A/' /etc/bhttp_btun.conf 2>/dev/null
         fi
     fi
 
@@ -208,17 +229,18 @@ resetear_python_completo() {
 }
 
 resetear_bhttp_completo() {
-    echo -e " ${A}⏳ Reseteando BHTTP Server y liberando puertos...   ${N}"
+    echo -e " ${A}⏳ Reseteando puerto de BHTTP Server (conservando motor parcheado)...   ${N}"
     if [ -f /etc/bhttp_btun.conf ]; then
         source /etc/bhttp_btun.conf 2>/dev/null
         [ -n "$P_EXT" ] && [ "$P_EXT" != "N/A" ] && fuser -k -9 "${P_EXT}/tcp" >/dev/null 2>&1
+        [ -n "$P_EXT" ] && [ "$P_EXT" != "N/A" ] && lsof -ti :"$P_EXT" 2>/dev/null | xargs -r kill -9 >/dev/null 2>&1
     fi
     systemctl stop bhttp >/dev/null 2>&1
     systemctl disable bhttp >/dev/null 2>&1
-    [ -f /root/bhttp-install.sh ] && bash /root/bhttp-install.sh --desinstalar < /dev/null >/dev/null 2>&1
-    rm -f /etc/bhttp_btun.conf
+    pkill -9 -f "/usr/local/lib/bhttp/bhttp-server.py" >/dev/null 2>&1
+    echo -e "P_EXT=N/A\nP_DEST=22" > /etc/bhttp_btun.conf
     systemctl daemon-reload
-    echo -e " ${V}✓ Puertos y rastros de BHTTP Server reseteados por completo.   ${N}"
+    echo -e " ${V}✓ Puerto de BHTTP Server liberado (Motor parcheado intacto en disco).   ${N}"
 }
 
 resetear_ssr_completo() {
@@ -353,6 +375,113 @@ menu_zona_horaria() {
             echo -e "\n ${R}Zona horaria no encontrada.   ${N}"
         fi
         echo -e "\n ${W}► Presiona Enter para continuar...${N}"; read
+    done
+}
+
+# ==========================================
+# MÓDULO 24: GESTOR MANUAL DE FAIL2BAN (ANTI-BOTS SSH)
+# ==========================================
+menu_fail2ban() {
+    while true; do
+        clear
+        local EST_F2B BANEADAS
+        if systemctl is-active --quiet fail2ban; then
+            EST_F2B="${V}[ ACTIVO ]${N}"
+            BANEADAS=$(fail2ban-client status sshd 2>/dev/null | grep "Currently banned" | awk -F':' '{print $2}' | tr -d ' \n\r')
+            BANEADAS=${BANEADAS:-0}
+        else
+            EST_F2B="${R}[ INACTIVO ]${N}"
+            BANEADAS="N/A"
+        fi
+
+        echo -e "${C}================================================${N}"
+        echo -e "       ${A}🛡️ PROTECCIÓN FAIL2BAN (ANTI-BOTS) 🛡️   ${N}"
+        echo -e "${C}================================================${N}"
+        echo -e " ${W}🔹 Estado Actual  :${N} $EST_F2B"
+        echo -e " ${W}🔹 IPs Bloqueadas :${N} ${A}$BANEADAS${N}"
+        echo -e "${C}────────────────────────────────────────────────────────${N}"
+        echo -e " ${V}[1]${N} ${W}🟢 Instalar y Encender Fail2Ban (Modo Seguro)   ${N}"
+        echo -e " ${A}[2]${N} ${W}⏸️  Apagar / Detener Fail2Ban   ${N}"
+        echo -e " ${C}[3]${N} ${W}👁️  Ver Estado e IPs Bloqueadas   ${N}"
+        echo -e " ${V}[4]${N} ${W}🔓 Desbloquear una IP Manualmente   ${N}"
+        echo -e " ${R}[5]${N} ${W}🗑️  Desinstalar Fail2Ban por Completo   ${N}"
+        echo -e " ${C}[0]${N} ${W}↩️  Volver al Menú de Protocolos   ${N}"
+        echo -e "${C}================================================${N}"
+        echo -ne " ${W}► Opción : ${N}"; read op_f2b
+
+        case $op_f2b in
+            1)
+                echo -e "\n ${A}⏳ Instalando y configurando Fail2Ban (Ubuntu/Debian)...   ${N}"
+                apt-get update -y >/dev/null 2>&1
+                apt-get install -y fail2ban >/dev/null 2>&1
+                mkdir -p /etc/fail2ban
+                cat << 'EOF_F2B' > /etc/fail2ban/jail.local
+[DEFAULT]
+ignoreip = 127.0.0.1/8 ::1
+bantime = 1h
+findtime = 10m
+maxretry = 5
+backend = systemd
+
+[sshd]
+enabled = true
+port = ssh
+mode = normal
+EOF_F2B
+                systemctl enable fail2ban >/dev/null 2>&1
+                systemctl restart fail2ban >/dev/null 2>&1
+                sleep 2
+                if systemctl is-active --quiet fail2ban; then
+                    echo -e "\n ${V}✓ ¡Fail2Ban ENCENDIDO! Protegiendo SSH (127.0.0.1 excluido).   ${N}"
+                else
+                    echo -e "\n ${R}[!] Fail2Ban no pudo arrancar. Detalles:   ${N}"
+                    journalctl -u fail2ban -n 8 --no-pager
+                fi
+                echo -e "\n ${W}► Presiona Enter para continuar...${N}"; read
+                ;;
+            2)
+                systemctl stop fail2ban >/dev/null 2>&1
+                systemctl disable fail2ban >/dev/null 2>&1
+                echo -e "\n ${A}⏸️ Fail2Ban apagado y deshabilitado del inicio automático.   ${N}"
+                echo -e "\n ${W}► Presiona Enter para continuar...${N}"; read
+                ;;
+            3)
+                clear
+                echo -e "${C}=== ESTADO ACTUAL DE FAIL2BAN (SSHD) ===${N}\n"
+                if systemctl is-active --quiet fail2ban; then
+                    fail2ban-client status sshd 2>/dev/null || fail2ban-client status
+                else
+                    echo -e " ${R}Fail2Ban está apagado actualmente.${N}"
+                fi
+                echo -e "\n ${W}► Presiona Enter para volver...${N}"; read
+                ;;
+            4)
+                if ! systemctl is-active --quiet fail2ban; then
+                    echo -e "\n ${R}Fail2Ban no está activo.${N}"
+                    echo -e "\n ${W}► Presiona Enter...${N}"; read
+                    continue
+                fi
+                echo -e "\n ${W}► Ingresa la IP exacta a desbloquear:${N}"
+                echo -ne " ${V}► ${N}"; read ip_unban
+                if [ -n "$ip_unban" ]; then
+                    fail2ban-client set sshd unbanip "$ip_unban" >/dev/null 2>&1 && \
+                    echo -e " ${V}✓ IP $ip_unban desbloqueada correctamente.${N}" || \
+                    echo -e " ${R}[!] No se pudo desbloquear (verifica que esté baneada).${N}"
+                fi
+                echo -e "\n ${W}► Presiona Enter para continuar...${N}"; read
+                ;;
+            5)
+                echo -e "\n ${R}⏳ Eliminando Fail2Ban...${N}"
+                systemctl stop fail2ban >/dev/null 2>&1
+                systemctl disable fail2ban >/dev/null 2>&1
+                apt-get purge -y fail2ban >/dev/null 2>&1
+                rm -f /etc/fail2ban/jail.local
+                echo -e " ${V}✓ Fail2Ban desinstalado por completo.${N}"
+                echo -e "\n ${W}► Presiona Enter para continuar...${N}"; read
+                ;;
+            0) break ;;
+            *) echo -e " ${R}Opción inválida.${N}"; sleep 1 ;;
+        esac
     done
 }
 
@@ -1915,14 +2044,387 @@ done
 }
 
 # ==========================================
-# MÓDULO 36: NUEVO BHTTP TUNNEL (DarkFull0726)
+# MÓDULO 36: BHTTP TUNNEL (MOTOR PARCHEADO ANTI-SCANNERS + MULTI-SESIÓN)
 # ==========================================
+asegurar_servidor_bhttp() {
+    local forzar="${1:-0}"
+    if ! command -v python3 >/dev/null 2>&1 || ! command -v lsof >/dev/null 2>&1 || ! command -v fuser >/dev/null 2>&1; then
+        apt-get update -y >/dev/null 2>&1
+        apt-get install -y python3 lsof psmisc >/dev/null 2>&1
+    fi
+
+    mkdir -p /usr/local/lib/bhttp
+
+    if [ "$forzar" = "1" ] || [ ! -s /usr/local/lib/bhttp/bhttp-server.py ] || ! grep -q "ZERODAY_BHTTP_PATCHED_V1" /usr/local/lib/bhttp/bhttp-server.py 2>/dev/null; then
+        cat << 'EOF_BHTTP' > /usr/local/lib/bhttp/bhttp-server.py
+#!/usr/bin/env python3
+# ZERODAY_BHTTP_PATCHED_V1
+# Servidor BHTTP autonomo para DTunnel (version asyncio parcheada: anti-scanners + multi-sesion).
+import argparse, asyncio, hashlib, struct, sys
+
+MAGIC = b"BHP1"
+LONGPOLL = 2.0        # espera max de un batch vacio a que el backend produzca datos
+MAX_PAYLOAD = 262144  # 256 KB max por trama (bloquea basura/scanners)
+IDLE_TIMEOUT = 180.0  # cierra sesiones sin actividad tras 3 minutos
+DEAD_TTL = 15.0       # retiene IDs cerrados 15s para evitar resurrecciones
+MAX_SESSIONS = 100    # tope de seguridad para VPS pequenas
+
+
+def log(msg):
+    sys.stderr.write("[bhttp] %s\n" % msg)
+    sys.stderr.flush()
+
+
+def keystream(sess, mode, seq, d, n):
+    base = hashlib.sha256(sess + bytes([mode]) + seq.to_bytes(8, "big") + bytes([d]))
+    out = bytearray()
+    c = 0
+    while len(out) < n:
+        h = base.copy()
+        h.update(c.to_bytes(4, "big"))
+        out += h.digest()
+        c += 1
+    return bytes(out[:n])
+
+
+def mask(data, sess, mode, seq, d):
+    return bytes(a ^ b for a, b in zip(data, keystream(sess, mode, seq, d, len(data))))
+
+
+def probe_reply(mode, size):
+    n = size if (mode == 2 and size >= 10) else 10
+    out = bytearray(MAGIC + bytes([1, mode]) + size.to_bytes(4, "big"))
+    for i in range(10, n):
+        out.append((i * 31) & 255)
+    return bytes(out)
+
+
+class Session:
+    """Un tunel logico: empareja el flujo BHTTP con la conexion al backend (sshd)."""
+    def __init__(self, sess, backend):
+        self.sess = sess
+        self.backend = backend
+        self.cond = asyncio.Condition()
+        self.up_lock = asyncio.Lock()
+        self.up_next = 0
+        self.up_pending = {}
+        self.down_raw = bytearray()
+        self.down_chunks = {}
+        self.down_assign = 0
+        self.eof = False
+        self.closed = False
+        self.br = None
+        self.bw = None
+        self.reader_task = None
+        now = asyncio.get_running_loop().time()
+        self.last_seen = now
+        self.closed_at = None
+
+    def touch(self):
+        self.last_seen = asyncio.get_running_loop().time()
+
+    async def connect(self):
+        host, port = self.backend
+        self.br, self.bw = await asyncio.open_connection(host, port)
+        log("sesion %s: conectada al backend %s:%d" % (self.sess.hex()[:8], host, port))
+        self.reader_task = asyncio.create_task(self._reader())
+
+    async def _reader(self):
+        total = 0
+        try:
+            while True:
+                data = await self.br.read(65536)
+                if not data:
+                    break
+                total += len(data)
+                async with self.cond:
+                    self.down_raw += data
+                    self.cond.notify_all()
+        except asyncio.CancelledError:
+            pass
+        except Exception as e:
+            log("sesion %s: error leyendo del backend: %s" % (self.sess.hex()[:8], e))
+        finally:
+            log("sesion %s: el backend cerro (recibidos %d B en bajada)"
+                % (self.sess.hex()[:8], total))
+            async with self.cond:
+                self.eof = True
+                if self.closed_at is None:
+                    self.closed_at = asyncio.get_running_loop().time()
+                self.cond.notify_all()
+
+    async def upload(self, seq, data):
+        self.touch()
+        if self.closed:
+            raise ConnectionError("session closed")
+        failed = False
+        async with self.up_lock:
+            if data and seq >= self.up_next and seq not in self.up_pending:
+                self.up_pending[seq] = data
+            while self.up_next in self.up_pending:
+                chunk = self.up_pending.pop(self.up_next)
+                try:
+                    self.bw.write(chunk)
+                    await self.bw.drain()
+                except Exception:
+                    failed = True
+                    break
+                self.up_next += 1
+        if failed:
+            await self.close()
+            raise ConnectionError("backend write failed")
+
+    async def download(self, seq, maxlen, deadline):
+        self.touch()
+        if maxlen <= 0 or maxlen > MAX_PAYLOAD:
+            maxlen = 1399
+        loop = asyncio.get_running_loop()
+        async with self.cond:
+            while True:
+                if self.closed:
+                    return b""
+                if seq < self.down_assign:
+                    return self.down_chunks.get(seq, b"")
+                if seq == self.down_assign:
+                    if self.down_raw:
+                        take = bytes(self.down_raw[:maxlen])
+                        del self.down_raw[:maxlen]
+                        self.down_chunks[self.down_assign] = take
+                        self.down_assign += 1
+                        self.cond.notify_all()
+                        return take
+                    if self.eof:
+                        self.down_assign += 1
+                        self.cond.notify_all()
+                        return b""
+                if not self.eof and loop.time() < deadline:
+                    try:
+                        await asyncio.wait_for(self.cond.wait(),
+                                               timeout=max(0.01, deadline - loop.time()))
+                    except asyncio.TimeoutError:
+                        pass
+                    continue
+                while self.down_assign <= seq:
+                    self.down_assign += 1
+                self.cond.notify_all()
+                return b""
+
+    async def ack(self, seq):
+        self.touch()
+        async with self.cond:
+            for k in [k for k in self.down_chunks if k <= seq]:
+                del self.down_chunks[k]
+
+    async def close(self):
+        async with self.cond:
+            if not self.closed:
+                self.closed = True
+                self.closed_at = asyncio.get_running_loop().time()
+            self.down_raw.clear()
+            self.down_chunks.clear()
+            self.cond.notify_all()
+        if self.reader_task and not self.reader_task.done():
+            self.reader_task.cancel()
+        try:
+            if self.bw is not None:
+                self.bw.close()
+        except Exception:
+            pass
+
+
+class Server:
+    def __init__(self, host, port, backend):
+        self.host, self.port, self.backend = host, port, backend
+        self.sessions = {}
+        self.slock = asyncio.Lock()
+
+    async def get_session(self, sess, allow_create=True):
+        async with self.slock:
+            s = self.sessions.get(sess)
+            if s is not None:
+                if s.closed:
+                    return None
+                s.touch()
+                return s
+            if not allow_create:
+                return None
+            if len(self.sessions) >= MAX_SESSIONS:
+                oldest_id = min(self.sessions, key=lambda k: self.sessions[k].last_seen)
+                await self.sessions[oldest_id].close()
+                del self.sessions[oldest_id]
+            s = Session(sess, self.backend)
+            await s.connect()
+            self.sessions[sess] = s
+            log("sesion %s: registrada (sesiones vivas: %d)"
+                % (sess.hex()[:8], len(self.sessions)))
+            return s
+
+    async def _reaper(self):
+        while True:
+            await asyncio.sleep(15)
+            now = asyncio.get_running_loop().time()
+            to_close = []
+            async with self.slock:
+                for sid, s in list(self.sessions.items()):
+                    idle = now - s.last_seen
+                    dead = ((s.closed or (s.eof and not s.down_raw))
+                            and s.closed_at is not None
+                            and (now - s.closed_at) > DEAD_TTL)
+                    if idle > IDLE_TIMEOUT or dead:
+                        to_close.append((sid, s))
+                        del self.sessions[sid]
+            for sid, s in to_close:
+                await s.close()
+                log("sesion %s: limpiada (sesiones vivas: %d)"
+                    % (sid.hex()[:8], len(self.sessions)))
+
+    async def handle(self, reader, writer):
+        try:
+            while True:
+                hdr = await reader.readexactly(29)
+                mode = hdr[0]
+                if mode not in (0, 1, 2, 3, 4):
+                    return
+                sess = hdr[1:17]
+                seq = int.from_bytes(hdr[17:25], "big")
+                ln = int.from_bytes(hdr[25:29], "big")
+                if ln > MAX_PAYLOAD:
+                    return
+                payload = b""
+                if ln and mode in (0, 1, 2, 3):
+                    raw = await reader.readexactly(ln)
+                    payload = mask(raw, sess, mode, seq, 0)
+
+                if payload[:4] == MAGIC:
+                    size = int.from_bytes(payload[6:10], "big") if len(payload) >= 10 else 0
+                    if size > MAX_PAYLOAD:
+                        return
+                    pmode = payload[5] if len(payload) >= 6 else mode
+                    body = mask(probe_reply(pmode, size), sess, mode, seq, 1)
+                    writer.write(bytes([0]) + len(body).to_bytes(4, "big") + body)
+                    await writer.drain()
+                    continue
+
+                if mode == 0:
+                    return
+
+                allow_create = (mode in (1, 2, 3) and seq == 0) or (mode == 1 and ln == 0)
+                s = await self.get_session(sess, allow_create=allow_create)
+                if s is None:
+                    return
+
+                if mode == 1:
+                    await s.upload(seq, payload)
+                    if writer.is_closing():
+                        return
+                    writer.write(bytes([0]) + (0).to_bytes(4, "big"))
+                    await writer.drain()
+                elif mode == 2:
+                    chunk = await s.download(seq, ln if ln > 0 else 1399,
+                                             asyncio.get_running_loop().time() + LONGPOLL)
+                    if writer.is_closing():
+                        return
+                    self._send_data(writer, sess, mode, seq, chunk)
+                    await writer.drain()
+                elif mode == 3:
+                    if len(payload) >= 6:
+                        chunk_size = int.from_bytes(payload[0:4], "big")
+                        count = payload[5]
+                    else:
+                        chunk_size, count = 1399, 1
+                    if chunk_size <= 0 or chunk_size > MAX_PAYLOAD:
+                        chunk_size = 1399
+                    if count <= 0:
+                        count = 1
+                    deadline = asyncio.get_running_loop().time() + LONGPOLL
+                    for i in range(count):
+                        chunk = await s.download(seq + i, chunk_size, deadline)
+                        if writer.is_closing():
+                            return
+                        self._send_data(writer, sess, mode, seq + i, chunk)
+                    await writer.drain()
+                elif mode == 4:
+                    await s.ack(seq)
+                    if writer.is_closing():
+                        return
+                    writer.write(bytes([0]) + (0).to_bytes(4, "big"))
+                    await writer.drain()
+        except (asyncio.IncompleteReadError, ConnectionError, OSError):
+            pass
+        except Exception as e:
+            log("handle: excepcion inesperada: %r" % e)
+        finally:
+            try:
+                writer.close()
+            except Exception:
+                pass
+
+    def _send_data(self, writer, sess, mode, seq, data):
+        real = len(data)
+        masked = mask(data, sess, mode, seq, 1) if data else b""
+        body = real.to_bytes(4, "big") + masked
+        writer.write(bytes([2]) + len(body).to_bytes(4, "big") + body)
+
+    async def serve(self):
+        asyncio.create_task(self._reaper())
+        srv = await asyncio.start_server(self.handle, self.host, self.port, backlog=512)
+        print("BHTTP escuchando en %s:%d -> backend %s:%d"
+              % (self.host, self.port, self.backend[0], self.backend[1]), flush=True)
+        async with srv:
+            await srv.serve_forever()
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--host", default="0.0.0.0")
+    ap.add_argument("--port", type=int, required=True)
+    ap.add_argument("--backend-host", default="127.0.0.1")
+    ap.add_argument("--backend-port", type=int, default=22)
+    a = ap.parse_args()
+    asyncio.run(Server(a.host, a.port, (a.backend_host, a.backend_port)).serve())
+
+
+if __name__ == "__main__":
+    main()
+EOF_BHTTP
+        chmod +x /usr/local/lib/bhttp/bhttp-server.py
+        python3 -m py_compile /usr/local/lib/bhttp/bhttp-server.py >/dev/null 2>&1
+    fi
+}
+
+reconstruir_servicio_bhttp() {
+    local p_ext="$1"
+    local p_dest="${2:-22}"
+    cat << EOF_SVC > /etc/systemd/system/bhttp.service
+[Unit]
+Description=Servidor BHTTP (DTunnel ZeroDay) puerto ${p_ext}
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/lib/bhttp/bhttp-server.py --host 0.0.0.0 --port ${p_ext} --backend-host 127.0.0.1 --backend-port ${p_dest}
+Restart=always
+RestartSec=2
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target
+EOF_SVC
+    iptables -I INPUT -p tcp --dport "$p_ext" -j ACCEPT >/dev/null 2>&1
+    ufw allow "${p_ext}/tcp" >/dev/null 2>&1
+    systemctl daemon-reload
+    systemctl enable bhttp >/dev/null 2>&1
+    systemctl restart bhttp
+}
+
 menu_bhttp() {
-    CFG="/etc/bhttp_btun.conf"
-    [ ! -f "$CFG" ] && echo -e "P_EXT=N/A\nP_DEST=N/A" > "$CFG"
-    
+    local CFG="/etc/bhttp_btun.conf"
+    [ ! -f "$CFG" ] && echo -e "P_EXT=N/A\nP_DEST=22" > "$CFG"
+
     while true; do
         clear
+        P_EXT="N/A"
+        P_DEST="22"
         source "$CFG" 2>/dev/null
         if systemctl is-active --quiet bhttp; then
             EST="\e[1;32m[ ON ]\e[0m"
@@ -1930,52 +2432,114 @@ menu_bhttp() {
             SHOW_P_DEST="\e[1;33m${P_DEST}\e[0m"
         else
             EST="\e[1;31m[ OFF ]\e[0m"
-            SHOW_P_EXT="\e[1;37m[ N/A ]\e[0m"
-            SHOW_P_DEST="\e[1;37m[ N/A ]\e[0m"
+            SHOW_P_EXT="\e[1;37m[ ${P_EXT} ]\e[0m"
+            SHOW_P_DEST="\e[1;37m[ ${P_DEST} ]\e[0m"
         fi
 
         echo -e "\e[1;36m================================================\e[0m"
-        echo -e "       \e[1;35m--- ADMINISTRADOR BHTTP TUNNEL ---\e[0m"
+        echo -e "    \e[1;35m--- ADMINISTRADOR BHTTP TUNNEL (PRO) ---\e[0m"
         echo -e "\e[1;36m================================================\e[0m"
         echo -e " \e[1;36m[1]\e[0m \e[1;37mINSTALAR / CAMBIAR PUERTO :\e[0m $SHOW_P_EXT"
         echo -e " \e[1;36m[2]\e[0m \e[1;37mPUERTO DE REDIRECCION     :\e[0m $SHOW_P_DEST"
-        echo -e " \e[1;36m[3]\e[0m \e[1;37mESTADO DEL SERVICIO\e[0m"
+        echo -e " \e[1;36m[3]\e[0m \e[1;37mESTADO Y LOGS DEL SERVICIO\e[0m"
         echo -e " \e[1;36m[4]\e[0m \e[1;37mINICIAR / PARAR SERVICIO  :\e[0m $EST"
-        echo -e " \e[1;31m[5]\e[0m \e[1;31mDESINSTALAR BHTTP\e[0m"
+        echo -e " \e[1;32m[5]\e[0m \e[1;37mREPARAR / ACTUALIZAR MOTOR BHTTP\e[0m"
+        echo -e " \e[1;31m[6]\e[0m \e[1;31mDESINSTALAR BHTTP\e[0m"
         echo -e " \e[1;33m[0]\e[0m \e[1;37m>> VOLVER AL MENU PRINCIPAL\e[0m"
         echo -e "\e[1;36m================================================\e[0m"
         echo -ne " \e[1;37m>> Ingresa una Opcion: \e[0m"; read op
         case $op in
-            1|2)
-                echo -e "\n \e[1;37m>> INGRESA PUERTO BHTTP (ej. 8080): \e[0m"; read nuevo_p
-                nuevo_p=${nuevo_p:-8080}
+            1)
+                echo -e "\n \e[1;37m>> INGRESA PUERTO BHTTP (ej. 443, 8080): \e[0m"; read nuevo_p
+                nuevo_p=${nuevo_p:-443}
+                if [[ ! "$nuevo_p" =~ ^[0-9]+$ ]] || [ "$nuevo_p" == "22" ]; then
+                    echo -e "\n \e[1;31mPuerto inválido o protegido (22).\e[0m"; sleep 2; continue
+                fi
                 echo -e " \e[1;32m[1]\e[0m \e[1;37mOpenSSH (22)\e[0m  \e[1;32m[2]\e[0m \e[1;37mDropbear (445)\e[0m  \e[1;32m[3]\e[0m \e[1;37mOtro\e[0m"
-                echo -ne " \e[1;37m>> Redirigir a: \e[0m"; read op_dest
+                echo -ne " \e[1;37m>> Redirigir a [Enter = ${P_DEST:-22}]: \e[0m"; read op_dest
+                case $op_dest in
+                    1) nuevo_d=22 ;;
+                    2) nuevo_d=445 ;;
+                    3) echo -ne " >> Puerto destino: "; read nuevo_d; nuevo_d=${nuevo_d:-22} ;;
+                    *) nuevo_d=${P_DEST:-22}; [ "$nuevo_d" == "N/A" ] && nuevo_d=22 ;;
+                esac
+
+                echo -e "\n \e[1;33m⏳ Configurando BHTTP parcheado ${nuevo_p} -> 127.0.0.1:${nuevo_d}...\e[0m"
+                asegurar_swap_vps
+                optimizar_sshd_estabilidad
+                asegurar_servidor_bhttp 0
+
+                systemctl stop bhttp >/dev/null 2>&1
+                pkill -9 -f "/usr/local/lib/bhttp/bhttp-server.py" >/dev/null 2>&1
+                [ -n "$P_EXT" ] && [ "$P_EXT" != "N/A" ] && liberar_puerto_fantasma "$P_EXT" "bhttp"
+                liberar_puerto_fantasma "$nuevo_p" "bhttp"
+
+                reconstruir_servicio_bhttp "$nuevo_p" "$nuevo_d"
+                echo -e "P_EXT=${nuevo_p}\nP_DEST=${nuevo_d}" > "$CFG"
+                sleep 2
+
+                if systemctl is-active --quiet bhttp && ss -tlnp | grep -qE ":${nuevo_p}\b"; then
+                    echo -e "\n \e[1;32m[OK] BHTTP parcheado activo en puerto ${nuevo_p} -> ${nuevo_d}.\e[0m"
+                else
+                    echo -e "\n \e[1;31m[!] Error al levantar BHTTP en el puerto ${nuevo_p}.\e[0m"
+                    journalctl -u bhttp -n 8 --no-pager
+                fi
+                echo -ne "\n Presiona Enter..."; read
+                ;;
+            2)
+                if [ -z "$P_EXT" ] || [ "$P_EXT" == "N/A" ]; then
+                    echo -e "\n \e[1;31mPrimero instala BHTTP con la opción [1].\e[0m"; sleep 2; continue
+                fi
+                echo -e "\n \e[1;32m[1]\e[0m \e[1;37mOpenSSH (22)\e[0m  \e[1;32m[2]\e[0m \e[1;37mDropbear (445)\e[0m  \e[1;32m[3]\e[0m \e[1;37mOtro\e[0m"
+                echo -ne " \e[1;37m>> Nuevo puerto de redirección: \e[0m"; read op_dest
                 case $op_dest in
                     2) nuevo_d=445 ;;
-                    3) echo -ne " >> Puerto: "; read nuevo_d; nuevo_d=${nuevo_d:-22} ;;
+                    3) echo -ne " >> Puerto destino: "; read nuevo_d; nuevo_d=${nuevo_d:-22} ;;
                     *) nuevo_d=22 ;;
                 esac
-                echo -e "\n \e[1;33mConfigurando BHTTP $nuevo_p -> $nuevo_d...\e[0m"
-                systemctl stop bhttp 2>/dev/null
-                liberar_puerto_fantasma "$nuevo_p" "bhttp"
-                if [ ! -f /root/bhttp-install.sh ]; then
-                    wget -qO /root/bhttp-install.sh "https://raw.githubusercontent.com/DarkFull0726/Bhttp/main/bhttp-install.sh?$(date +%s)" < /dev/null
-                    chmod +x /root/bhttp-install.sh
-                fi
-                bash /root/bhttp-install.sh --puerto "$nuevo_p" < /dev/null >/dev/null 2>&1
-                if [ -f /etc/systemd/system/bhttp.service ] && [ "$nuevo_d" != "22" ]; then
-                    sed -i "s/127.0.0.1:22/127.0.0.1:${nuevo_d}/g" /etc/systemd/system/bhttp.service
-                    sed -i "s/:22/:${nuevo_d}/g" /etc/systemd/system/bhttp.service
-                    systemctl daemon-reload
-                    systemctl restart bhttp
-                fi
-                echo -e "P_EXT=${nuevo_p}\nP_DEST=${nuevo_d}" > "$CFG"
-                echo -e "\n \e[1;32m[OK] Instalado.\e[0m"; sleep 1
+                asegurar_servidor_bhttp 0
+                reconstruir_servicio_bhttp "$P_EXT" "$nuevo_d"
+                echo -e "P_EXT=${P_EXT}\nP_DEST=${nuevo_d}" > "$CFG"
+                echo -e "\n \e[1;32m[OK] Redirección actualizada a 127.0.0.1:${nuevo_d} (motor intacto).\e[0m"
+                sleep 1
                 ;;
-            3) clear; systemctl status bhttp --no-pager; echo -ne "\n Enter..."; read ;;
-            4) systemctl is-active --quiet bhttp && systemctl stop bhttp || systemctl start bhttp; sleep 1 ;;
-            5) systemctl stop bhttp 2>/dev/null; [ -f /root/bhttp-install.sh ] && bash /root/bhttp-install.sh --desinstalar < /dev/null >/dev/null 2>&1; echo -e "P_EXT=N/A\nP_DEST=N/A" > "$CFG"; echo -e "\n \e[1;31mDesinstalado.\e[0m"; sleep 1 ;;
+            3)
+                clear
+                systemctl status bhttp --no-pager
+                echo -e "\n\e[1;36m--- Últimos eventos de BHTTP ---\e[0m"
+                journalctl -u bhttp -n 15 --no-pager
+                echo -ne "\n Presiona Enter..."; read
+                ;;
+            4)
+                if systemctl is-active --quiet bhttp; then
+                    systemctl stop bhttp
+                    echo -e "\n \e[1;33mBHTTP detenido.\e[0m"
+                else
+                    asegurar_servidor_bhttp 0
+                    systemctl start bhttp
+                    echo -e "\n \e[1;32mBHTTP iniciado.\e[0m"
+                fi
+                sleep 1
+                ;;
+            5)
+                echo -e "\n \e[1;33m⏳ Reescribiendo motor BHTTP parcheado...\e[0m"
+                asegurar_servidor_bhttp 1
+                if [ -n "$P_EXT" ] && [ "$P_EXT" != "N/A" ]; then
+                    reconstruir_servicio_bhttp "$P_EXT" "${P_DEST:-22}"
+                fi
+                echo -e " \e[1;32m[OK] Motor BHTTP actualizado y verificado.\e[0m"
+                sleep 2
+                ;;
+            6)
+                systemctl stop bhttp >/dev/null 2>&1
+                systemctl disable bhttp >/dev/null 2>&1
+                pkill -9 -f "/usr/local/lib/bhttp/bhttp-server.py" >/dev/null 2>&1
+                [ -n "$P_EXT" ] && [ "$P_EXT" != "N/A" ] && fuser -k -9 "${P_EXT}/tcp" >/dev/null 2>&1
+                rm -rf /usr/local/lib/bhttp /etc/systemd/system/bhttp.service /root/bhttp-install.sh
+                systemctl daemon-reload
+                echo -e "P_EXT=N/A\nP_DEST=22" > "$CFG"
+                echo -e "\n \e[1;31mBHTTP desinstalado por completo.\e[0m"; sleep 1
+                ;;
             0) break ;;
         esac
     done
@@ -2678,7 +3242,7 @@ case $op_inst in
 20) menu_limpiador_puertos ;;
 21) iptables -A FORWARD -m string --string "BitTorrent" --algo bm -j DROP; echo " Bloqueado   "; echo -e "\n ${W}► Presiona Enter para continuar...${N}"; read ;;
 22) menu_badvpn ;;
-24) apt install fail2ban -y >/dev/null 2>&1; systemctl enable fail2ban >/dev/null 2>&1; systemctl start fail2ban; echo " Listo   "; echo -e "\n ${W}► Presiona Enter para continuar...${N}"; read ;;
+24) menu_fail2ban ;;
 26) curl -s https://raw.githubusercontent.com/sivel/speedtest-cli/master/speedtest.py | python3 -; echo -e "\n ${W}► Presiona Enter para continuar...${N}"; read ;;
 27) info_sistema; echo -e "\n ${W}► Presiona Enter para continuar...${N}"; read ;;
 30) menu_zona_horaria ;;
@@ -2710,7 +3274,7 @@ echo -e "${C}──────────────────────�
 echo -ne " ${W}► Opcion : ${N}"; read opcion
 case $opcion in
 1|01) menu_usuarios ;;
-2|02) clear; optimizar_sshd_estabilidad; limpiar_basura_disco; ufw allow 22/tcp; ufw allow 80/tcp; ufw allow 443/tcp; ufw allow 444/tcp; ufw allow 8080/tcp; ufw allow 8888/tcp; ufw allow 8443/tcp; ufw allow 53/udp; ufw allow 5300/udp; ufw allow 36712/udp; ufw allow 7200/udp; ufw allow 7300/udp; ufw --force enable; echo -e " ${V}Firewall y Red Optimizados.   ${N}"; echo -e "\n ${W}► Presiona Enter para continuar...${N}"; read ;;
+2|02) clear; asegurar_swap_vps; optimizar_sshd_estabilidad; limpiar_basura_disco; ufw allow 22/tcp; ufw allow 80/tcp; ufw allow 443/tcp; ufw allow 444/tcp; ufw allow 8080/tcp; ufw allow 8888/tcp; ufw allow 8443/tcp; ufw allow 53/udp; ufw allow 5300/udp; ufw allow 36712/udp; ufw allow 7200/udp; ufw allow 7300/udp; ufw --force enable; echo -e " ${V}Swap, Firewall y Red Optimizados.   ${N}"; echo -e "\n ${W}► Presiona Enter para continuar...${N}"; read ;;
 3|03) ver_usuarios_online ;;
 4|04|5|05|8|08) menu_protocolos ;;
 6|06) configurar_banner ;;
