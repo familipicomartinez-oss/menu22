@@ -53,6 +53,67 @@ asegurar_swap_vps() {
 }
 
 # ==========================================
+# COMPATIBILIDAD OPENSSH (DEBIAN 13+ / UBUNTU NUEVOS Y ANTERIORES)
+# ==========================================
+asegurar_compatibilidad_openssh() {
+    local conf_dir="/etc/ssh/sshd_config.d"
+    local conf_file="${conf_dir}/01-zeroday-compat.conf"
+
+    [ ! -f /etc/ssh/sshd_config ] && return 0
+    grep -q "^# ZERODAY_OPENSSH_COMPAT_V1" "$conf_file" 2>/dev/null && return 0
+
+    mkdir -p "$conf_dir" /run/sshd 2>/dev/null
+    [ -f /etc/ssh/ssh_host_rsa_key ] || ssh-keygen -t rsa -b 3072 -f /etc/ssh/ssh_host_rsa_key -N "" >/dev/null 2>&1
+
+    if ! grep -Eq '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf' /etc/ssh/sshd_config 2>/dev/null; then
+        cp -a /etc/ssh/sshd_config /etc/ssh/sshd_config.zd.inc.bak 2>/dev/null
+        sed -i '1i Include /etc/ssh/sshd_config.d/*.conf' /etc/ssh/sshd_config
+        if ! sshd -t >/dev/null 2>&1; then
+            mv -f /etc/ssh/sshd_config.zd.inc.bak /etc/ssh/sshd_config 2>/dev/null
+            return 0
+        fi
+        rm -f /etc/ssh/sshd_config.zd.inc.bak 2>/dev/null
+    fi
+
+    local kex="" key="" cipher="" mac="" a
+    for a in diffie-hellman-group-exchange-sha256 diffie-hellman-group14-sha256 diffie-hellman-group14-sha1 diffie-hellman-group1-sha1; do
+        ssh -Q kex 2>/dev/null | grep -qx "$a" && kex="${kex:+${kex},}${a}"
+    done
+    for a in ssh-rsa; do
+        ssh -Q key 2>/dev/null | grep -qx "$a" && key="${key:+${key},}${a}"
+    done
+    for a in aes128-cbc aes256-cbc; do
+        ssh -Q cipher 2>/dev/null | grep -qx "$a" && cipher="${cipher:+${cipher},}${a}"
+    done
+    for a in hmac-sha1; do
+        ssh -Q mac 2>/dev/null | grep -qx "$a" && mac="${mac:+${mac},}${a}"
+    done
+
+    echo "# ZERODAY_OPENSSH_COMPAT_V1" > "$conf_file"
+
+    local line
+    for line in \
+        "${kex:+KexAlgorithms +${kex}}" \
+        "${key:+HostKeyAlgorithms +${key}}" \
+        "${key:+PubkeyAcceptedAlgorithms +${key}}" \
+        "${cipher:+Ciphers +${cipher}}" \
+        "${mac:+MACs +${mac}}" \
+        "PasswordAuthentication yes" \
+        "PerSourcePenaltyExemptList 127.0.0.1,::1"
+    do
+        [ -z "$line" ] && continue
+        echo "$line" >> "$conf_file"
+        sshd -t >/dev/null 2>&1 || sed -i '$d' "$conf_file"
+    done
+
+    if sshd -t >/dev/null 2>&1; then
+        systemctl reload ssh >/dev/null 2>&1 || systemctl reload sshd >/dev/null 2>&1 || systemctl restart ssh >/dev/null 2>&1 || systemctl restart sshd >/dev/null 2>&1 || true
+    else
+        rm -f "$conf_file"
+    fi
+}
+
+# ==========================================
 # BLINDAJE AUTOMÁTICO DE ESTABILIDAD SSHD Y RED
 # ==========================================
 optimizar_sshd_estabilidad() {
@@ -75,6 +136,7 @@ EOF_SSH
             cp -f /etc/ssh/sshd_config.zd.bak /etc/ssh/sshd_config 2>/dev/null
         fi
     fi
+    asegurar_compatibilidad_openssh
     sysctl -w net.ipv4.tcp_keepalive_time=60 >/dev/null 2>&1
     sysctl -w net.ipv4.tcp_keepalive_intvl=10 >/dev/null 2>&1
     sysctl -w net.ipv4.tcp_keepalive_probes=6 >/dev/null 2>&1
@@ -2570,7 +2632,7 @@ asegurar_binario_hcr() {
     if [ -s /etc/hcr/hcr-server ] && [ $(wc -c < /etc/hcr/hcr-server 2>/dev/null || echo 0) -gt 500000 ]; then
         cp -f /etc/hcr/hcr-server /usr/local/bin/hcr-server
         cp -f /etc/hcr/hcr-server /root/hcr-backup/hcr-server
-        chmod 755 /usr/local/bin/hcr-server /etc/hcr/hcr-server
+        chmod 755 /usr/local/bin/hcr-server /root/hcr-backup/hcr-server
         return 0
     fi
 
