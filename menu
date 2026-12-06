@@ -3021,7 +3021,8 @@ instalar_slowdns() {
 
     echo -e "\n ${V}⏳ Instalando dependencias...   ${N}"
     apt-get update -y > /dev/null 2>&1
-    apt-get install iptables curl wget dnsutils lsof psmisc -y > /dev/null 2>&1
+    apt-get install iptables curl wget dnsutils lsof psmisc ca-certificates git -y > /dev/null 2>&1
+    asegurar_swap_vps
     optimizar_sshd_estabilidad
 
     mkdir -p /etc/slowdns
@@ -3034,11 +3035,11 @@ instalar_slowdns() {
 
     DESCARGA_DNS=0
     for url_dns in "${MIRRORS_DNS[@]}"; do
-        curl -4 -sL --connect-timeout 8 "$url_dns" -o /etc/slowdns/dnstt-server
+        curl -4 -fsSL --connect-timeout 10 --max-time 30 "$url_dns" -o /etc/slowdns/dnstt-server 2>/dev/null
         TAM_DNS=$(wc -c < /etc/slowdns/dnstt-server 2>/dev/null || echo 0)
         if [ "$TAM_DNS" -gt 1000000 ]; then
             chmod +x /etc/slowdns/dnstt-server
-            if /etc/slowdns/dnstt-server -help >/dev/null 2>&1 || /etc/slowdns/dnstt-server -h >/dev/null 2>&1; then
+            if /etc/slowdns/dnstt-server -h 2>&1 | grep -qiE "udp|privkey|usage"; then
                 DESCARGA_DNS=1
                 break
             fi
@@ -3047,25 +3048,52 @@ instalar_slowdns() {
     done
 
     if [ "$DESCARGA_DNS" -eq 0 ]; then
-        echo -e " ${A}⚙️ Compilando motor DNSTT oficial (15s)...   ${N}"
-        apt-get install golang-go git -y > /dev/null 2>&1
-        rm -rf /tmp/dnstt_src
-        git clone -q https://www.bamsoftware.com/git/dnstt.git /tmp/dnstt_src 2>/dev/null || git clone -q https://repo.or.cz/dnstt.git /tmp/dnstt_src 2>/dev/null
-        if [ -d "/tmp/dnstt_src/dnstt-server" ]; then
-            cd /tmp/dnstt_src/dnstt-server
-            go build -o /etc/slowdns/dnstt-server >/dev/null 2>&1
-            cd /etc/slowdns
-            rm -rf /tmp/dnstt_src
-            chmod +x /etc/slowdns/dnstt-server 2>/dev/null
+        echo -e " ${A}⚙️ Compilando motor DNSTT universal (Ubuntu/Debian)...   ${N}"
+        local GO_BIN=""
+        if command -v go >/dev/null 2>&1; then
+            local GO_MINOR
+            GO_MINOR=$(go version 2>/dev/null | sed -nE 's/.*go1\.([0-9]+).*/\1/p')
+            if [[ "$GO_MINOR" =~ ^[0-9]+$ ]] && [ "$GO_MINOR" -ge 21 ]; then
+                GO_BIN="$(command -v go)"
+            fi
+        fi
+
+        if [ -z "$GO_BIN" ]; then
+            local ARCH GO_VER
+            ARCH=$(dpkg --print-architecture 2>/dev/null || echo "amd64")
+            GO_VER=$(curl -4 -fsSL --connect-timeout 10 "https://go.dev/VERSION?m=text" 2>/dev/null | head -n 1 | tr -d ' \r\n')
+            GO_VER=${GO_VER:-go1.23.6}
+            rm -rf /tmp/go_zd /tmp/go_zd.tgz
+            if curl -4 -fsSL --connect-timeout 15 --max-time 120 "https://go.dev/dl/${GO_VER}.linux-${ARCH}.tar.gz" -o /tmp/go_zd.tgz 2>/dev/null; then
+                mkdir -p /tmp/go_zd
+                tar -C /tmp/go_zd -xzf /tmp/go_zd.tgz 2>/dev/null
+                rm -f /tmp/go_zd.tgz
+                [ -x /tmp/go_zd/go/bin/go ] && GO_BIN="/tmp/go_zd/go/bin/go"
+            fi
+        fi
+
+        if [ -n "$GO_BIN" ]; then
+            rm -rf /tmp/dnstt_src /tmp/go_cache_zd /tmp/go_path_zd /tmp/dnstt_build.log
+            git clone -q https://www.bamsoftware.com/git/dnstt.git /tmp/dnstt_src 2>/dev/null || \
+            git clone -q https://repo.or.cz/dnstt.git /tmp/dnstt_src 2>/dev/null
+            if [ -d "/tmp/dnstt_src/dnstt-server" ]; then
+                cd /tmp/dnstt_src/dnstt-server
+                HOME=/root CGO_ENABLED=0 GOCACHE=/tmp/go_cache_zd GOPATH=/tmp/go_path_zd "$GO_BIN" build -o /etc/slowdns/dnstt-server >/tmp/dnstt_build.log 2>&1
+                cd /etc/slowdns
+                chmod +x /etc/slowdns/dnstt-server 2>/dev/null
+            fi
+            rm -rf /tmp/dnstt_src /tmp/go_zd /tmp/go_cache_zd /tmp/go_path_zd
         fi
     fi
 
-    if [ ! -x "/etc/slowdns/dnstt-server" ]; then
+    if [ ! -x "/etc/slowdns/dnstt-server" ] || ! /etc/slowdns/dnstt-server -h 2>&1 | grep -qiE "udp|privkey|usage"; then
         echo -e "\n ${R}[!] Error al obtener dnstt-server.   ${N}"
-        rm -rf /etc/slowdns
+        [ -s /tmp/dnstt_build.log ] && tail -n 5 /tmp/dnstt_build.log
+        rm -rf /etc/slowdns /tmp/dnstt_build.log
         echo -e "\n ${W}► Presiona Enter para continuar...${N}"; read
         return
     fi
+    rm -f /tmp/dnstt_build.log
 
     echo -e " ${V}🔑 Generando llaves criptográficas...   ${N}"
     /etc/slowdns/dnstt-server -gen-key -privkey-file /etc/slowdns/server.key -pubkey-file /etc/slowdns/server.pub > /etc/slowdns/keys.txt 2>&1
