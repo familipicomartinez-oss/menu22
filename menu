@@ -632,6 +632,7 @@ S_OS=$(grep -oP '(?<=PRETTY_NAME=")[^"]+' /etc/os-release 2>/dev/null || echo "L
 S_ARCH=$(uname -m)
 S_CPU=$(nproc)
 FECHA_ACT=$(date +'%d/%m/%Y - %I:%M %p')
+BBR_MAIN=$([ "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)" == "bbr" ] && echo -e "${V}[ON]${N}" || echo -e "${R}[OFF]${N}")
 STR_PORTS=""
 C_PORT=0
 agregar_puerto() {
@@ -721,7 +722,7 @@ echo -e " ${M}🟢 PUERTOS ACTIVOS:   ${N}"
 echo -e " $STR_PORTS"
 echo -e "${C}────────────────────────────────────────────────────────${N}"
 echo -e " ${W}🔹 TOTAL:  ${N}${A}${MEM_TOTAL}M${N} ${W}🔹 M|LIBRE:  ${N}${V}${LIBRE_RAM}M${N} ${W}🔹 EN USO:  ${N}${R}${MEM_USADA}M  ${N}"
-echo -e " ${W}🔹 U/RAM:  ${N}${M}${PORCENT_RAM}%  ${N}"
+echo -e " ${W}🔹 U/RAM:  ${N}${M}${PORCENT_RAM}%${N}   ${W}🔹 TCP BBR:  ${N}${BBR_MAIN}  "
 echo -e "${C}────────────────────────────────────────────────────────${N}"
 }
 
