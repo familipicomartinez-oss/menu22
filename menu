@@ -215,6 +215,14 @@ liberar_puerto_fantasma() {
         fi
     fi
 
+    if [ "$conservar" != "dropbear" ] && [ -f /etc/dropbear_puerto.conf ]; then
+        if [ "$(cat /etc/dropbear_puerto.conf 2>/dev/null | tr -d ' \n\r')" == "$pt" ]; then
+            systemctl stop dropbear >/dev/null 2>&1
+            pkill -9 dropbear >/dev/null 2>&1
+            rm -f /etc/dropbear_puerto.conf
+        fi
+    fi
+
     if [ "$conservar" != "bhttp" ] && [ -f /etc/bhttp_btun.conf ]; then
         source /etc/bhttp_btun.conf 2>/dev/null
         if [ "$P_EXT" == "$pt" ]; then
@@ -441,6 +449,168 @@ menu_zona_horaria() {
 }
 
 # ==========================================
+# SELECTOR DE DESTINO SSH (OPENSSH 22 / DROPBEAR / OTRO)
+# ==========================================
+seleccionar_destino_ssh() {
+    local def="${1:-22}"
+    local pt_db="445"
+    local est_db="${R}[OFF]${N}"
+    if [ -f /etc/dropbear_puerto.conf ]; then
+        local tmp_db
+        tmp_db=$(tr -d ' \n\r' < /etc/dropbear_puerto.conf 2>/dev/null)
+        [[ "$tmp_db" =~ ^[0-9]+$ ]] && pt_db="$tmp_db"
+    fi
+    if systemctl is-active --quiet dropbear && ss -tlnp | grep -qE ":${pt_db}\b"; then
+        est_db="${V}[ON]${N}"
+    fi
+    echo -e "\n ${W}► Puerto SSH interno de destino (para repartir carga):${N}"
+    echo -e " ${V}[1]${N} ${W}OpenSSH (22)${N}   ${V}[2]${N} ${W}Dropbear (${pt_db})${N} $est_db   ${V}[3]${N} ${W}Otro${N}"
+    echo -ne " ${W}► Opción [Enter = ${def}]: ${N}"; read op_dst_ssh
+    case $op_dst_ssh in
+        1) DEST_SSH_SEL="22" ;;
+        2) DEST_SSH_SEL="$pt_db" ;;
+        3)
+            echo -ne " ${W}► Ingresa el puerto interno destino: ${N}"; read DEST_SSH_SEL
+            [[ ! "$DEST_SSH_SEL" =~ ^[0-9]+$ ]] && DEST_SSH_SEL="$def"
+            ;;
+        *) DEST_SSH_SEL="$def" ;;
+    esac
+}
+
+# ==========================================
+# MÓDULO 2: DROPBEAR SSH ALTERNO (COMPATIBLE DEBIAN/UBUNTU)
+# ==========================================
+menu_dropbear() {
+    while true; do
+        clear
+        local PT_DB EST_DB
+        PT_DB=$([ -f /etc/dropbear_puerto.conf ] && tr -d ' \n\r' < /etc/dropbear_puerto.conf || echo "N/A")
+        if systemctl is-active --quiet dropbear && [ "$PT_DB" != "N/A" ] && ss -tlnp | grep -qE ":${PT_DB}\b"; then
+            EST_DB="${V}[ ACTIVO ]${N}"
+        else
+            EST_DB="${R}[ INACTIVO ]${N}"
+        fi
+
+        echo -e "${C}================================================${N}"
+        echo -e "       ${A}🐻 GESTOR DROPBEAR SSH ALTERNO 🐻   ${N}"
+        echo -e "${C}================================================${N}"
+        echo -e " ${W}🔹 Puerto Dropbear :${N} ${V}$PT_DB${N}  ${W}| Estado :${N} $EST_DB"
+        echo -e " ${W}🔹 OpenSSH Base    :${N} ${A}22 (Intacto para Termius)${N}"
+        echo -e "${C}────────────────────────────────────────────────────────${N}"
+        echo -e " ${V}[1]${N} ${W}🟢 Instalar / Cambiar Puerto Dropbear (Ej: 445)   ${N}"
+        echo -e " ${V}[2]${N} ${W}▶️  Iniciar / Reiniciar Dropbear   ${N}"
+        echo -e " ${A}[3]${N} ${W}⏸️  Detener Dropbear   ${N}"
+        echo -e " ${R}[4]${N} ${W}🗑️  Desinstalar Dropbear   ${N}"
+        echo -e " ${C}[0]${N} ${W}↩️  Volver al Menú de Protocolos   ${N}"
+        echo -e "${C}================================================${N}"
+        echo -ne " ${W}► Opción : ${N}"; read op_db
+
+        case $op_db in
+            1)
+                echo -e "\n ${W}► Puerto para Dropbear (Recomendado: 445, 143) [Default: 445]:${N}"
+                echo -ne " ${V}► ${N}"; read pt_nuevo_db
+                pt_nuevo_db=${pt_nuevo_db:-445}
+                if [[ ! "$pt_nuevo_db" =~ ^[0-9]+$ ]] || [ "$pt_nuevo_db" == "22" ]; then
+                    echo -e "\n ${R}Puerto inválido o protegido (22 queda reservado para OpenSSH).   ${N}"
+                    echo -e "\n ${W}► Presiona Enter para continuar...${N}"; read
+                    continue
+                fi
+
+                echo -e "\n ${A}⏳ Instalando y configurando Dropbear en el puerto $pt_nuevo_db...   ${N}"
+                DEBIAN_FRONTEND=noninteractive apt-get update -y >/dev/null 2>&1
+                DEBIAN_FRONTEND=noninteractive apt-get install -y dropbear-bin lsof psmisc >/dev/null 2>&1 || \
+                DEBIAN_FRONTEND=noninteractive apt-get install -y dropbear lsof psmisc >/dev/null 2>&1
+
+                local DB_BIN
+                DB_BIN=$(command -v dropbear 2>/dev/null || echo "/usr/sbin/dropbear")
+                if [ ! -x "$DB_BIN" ]; then
+                    echo -e "\n ${R}[!] No se pudo instalar el binario de Dropbear.   ${N}"
+                    echo -e "\n ${W}► Presiona Enter para continuar...${N}"; read
+                    continue
+                fi
+
+                systemctl stop dropbear >/dev/null 2>&1
+                pkill -9 dropbear >/dev/null 2>&1
+                [ -n "$PT_DB" ] && [ "$PT_DB" != "N/A" ] && liberar_puerto_fantasma "$PT_DB" "dropbear"
+                liberar_puerto_fantasma "$pt_nuevo_db" "dropbear"
+
+                mkdir -p /etc/dropbear
+                if command -v dropbearkey >/dev/null 2>&1; then
+                    [ -s /etc/dropbear/dropbear_rsa_host_key ] || dropbearkey -t rsa -f /etc/dropbear/dropbear_rsa_host_key >/dev/null 2>&1
+                    [ -s /etc/dropbear/dropbear_ecdsa_host_key ] || dropbearkey -t ecdsa -f /etc/dropbear/dropbear_ecdsa_host_key >/dev/null 2>&1
+                    [ -s /etc/dropbear/dropbear_ed25519_host_key ] || dropbearkey -t ed25519 -f /etc/dropbear/dropbear_ed25519_host_key >/dev/null 2>&1
+                fi
+
+                local BANNER_OPT=""
+                [ -s /etc/issue.net ] && BANNER_OPT="-b /etc/issue.net"
+
+                cat << EOF_DB > /etc/systemd/system/dropbear.service
+[Unit]
+Description=Dropbear SSH Alterno (ZeroDay) puerto ${pt_nuevo_db}
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=${DB_BIN} -F -E -R -p ${pt_nuevo_db} -K 30 -I 0 ${BANNER_OPT}
+Restart=always
+RestartSec=2
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target
+EOF_DB
+
+                echo "$pt_nuevo_db" > /etc/dropbear_puerto.conf
+                iptables -I INPUT -p tcp --dport "$pt_nuevo_db" -j ACCEPT >/dev/null 2>&1
+                ufw allow "${pt_nuevo_db}/tcp" >/dev/null 2>&1
+                systemctl daemon-reload
+                systemctl enable dropbear >/dev/null 2>&1
+                systemctl restart dropbear
+                sleep 2
+
+                if systemctl is-active --quiet dropbear && ss -tlnp | grep -qE ":${pt_nuevo_db}\b"; then
+                    echo -e "\n ${V}✓ ¡Dropbear activo en el puerto $pt_nuevo_db! (OpenSSH 22 intacto).   ${N}"
+                else
+                    echo -e "\n ${R}[!] Dropbear no pudo iniciar en el puerto $pt_nuevo_db. Detalles:   ${N}"
+                    journalctl -u dropbear -n 8 --no-pager
+                fi
+                echo -e "\n ${W}► Presiona Enter para continuar...${N}"; read
+                ;;
+            2)
+                if [ ! -f /etc/dropbear_puerto.conf ]; then
+                    echo -e "\n ${R}Primero instala Dropbear con la opción [1].   ${N}"
+                else
+                    systemctl restart dropbear >/dev/null 2>&1
+                    sleep 1
+                    systemctl is-active --quiet dropbear && \
+                    echo -e "\n ${V}✓ Dropbear reiniciado en el puerto $PT_DB.   ${N}" || \
+                    echo -e "\n ${R}[!] Error al iniciar Dropbear.   ${N}"
+                fi
+                echo -e "\n ${W}► Presiona Enter para continuar...${N}"; read
+                ;;
+            3)
+                systemctl stop dropbear >/dev/null 2>&1
+                pkill -9 dropbear >/dev/null 2>&1
+                echo -e "\n ${A}⏸️ Dropbear detenido (OpenSSH 22 sigue activo).   ${N}"
+                echo -e "\n ${W}► Presiona Enter para continuar...${N}"; read
+                ;;
+            4)
+                systemctl stop dropbear >/dev/null 2>&1
+                systemctl disable dropbear >/dev/null 2>&1
+                pkill -9 dropbear >/dev/null 2>&1
+                [ -n "$PT_DB" ] && [ "$PT_DB" != "N/A" ] && fuser -k -9 "${PT_DB}/tcp" >/dev/null 2>&1
+                rm -f /etc/systemd/system/dropbear.service /etc/dropbear_puerto.conf
+                systemctl daemon-reload
+                echo -e "\n ${R}🗑️ Dropbear desactivado y puerto liberado.   ${N}"
+                echo -e "\n ${W}► Presiona Enter para continuar...${N}"; read
+                ;;
+            0) break ;;
+            *) echo -e " ${R}Opción inválida.${N}"; sleep 1 ;;
+        esac
+    done
+}
+
+# ==========================================
 # MÓDULO 23: ACELERADOR DE RED TCP BBR NATIVO (SEGURO)
 # ==========================================
 menu_bbr() {
@@ -653,6 +823,13 @@ agregar_puerto() {
 }
 
 ss -tlnp | grep -qE ":22\b" && agregar_puerto "🔹 SSH: ${V}22${N}"
+
+if [ -f /etc/dropbear_puerto.conf ]; then
+    PT_DB=$(cat /etc/dropbear_puerto.conf 2>/dev/null | tr -d ' \n\r')
+    if [ -n "$PT_DB" ] && ss -tlnp | grep -qE ":${PT_DB}\b"; then
+        agregar_puerto "🔹 Dropbear: ${V}$PT_DB${N}"
+    fi
+fi
 
 if [ -f /usr/local/etc/xray/puerto.txt ]; then
     PT_V2=$(cat /usr/local/etc/xray/puerto.txt | tr -d ' \n\r')
@@ -900,7 +1077,8 @@ echo -e "${C}----------------------------------------${N}"
 echo -ne " ${W}► Opcion : ${N}"; read op_ssl
 case $op_ssl in
 1)
-p1=22
+seleccionar_destino_ssh "22"
+p1="$DEST_SSH_SEL"
 echo -e " ${W}► Puerto externo SSL a elegir (Ej: 443, 444):${N}"
 echo -ne " ${V}► ${N}"; read p2; p2=${p2:-443}
 echo -e " ${A}⏳ Limpiando posibles puertos fantasmas en $p2 y preparando Stunnel4...   ${N}"
@@ -960,7 +1138,7 @@ systemctl restart stunnel4
 sleep 2
 
 if systemctl is-active --quiet stunnel4 && ss -tlnp | grep -qE ":${p2}\b"; then
-    echo -e " ${V}¡SSL instalado, blindado contra desconexiones y activo en puerto $p2!   ${N}"
+    echo -e " ${V}¡SSL instalado, blindado contra desconexiones y activo en puerto $p2 -> $p1!   ${N}"
 else
     echo -e " ${R}ERROR: Stunnel4 no pudo iniciar en el puerto $p2. Detalles del sistema:   ${N}"
     journalctl -u stunnel4.service -n 5 --no-pager
@@ -974,8 +1152,8 @@ if [ ! -f /etc/stunnel/stunnel.conf ]; then
     continue
 fi
 echo -e "\n${C}=== ADICIONAR PUERTO SSL ===   ${N}"
-echo -e " ${W}► Puerto Local Interno (Default: 22):${N}"
-echo -ne " ${V}► ${N}"; read p_int; p_int=${p_int:-22}
+seleccionar_destino_ssh "22"
+p_int="$DEST_SSH_SEL"
 echo -e " ${W}► NUEVO Puerto SSL a escuchar (Ej: 444, 445):${N}"
 echo -ne " ${V}► ${N}"; read p_ext
 if [ -z "$p_ext" ]; then
@@ -1325,6 +1503,9 @@ menu_ssl_python() {
                 echo -ne " ${V}► ${N}"; read p_int
                 p_int=${p_int:-80}
 
+                seleccionar_destino_ssh "22"
+                local p_ssh_sp="$DEST_SSH_SEL"
+
                 echo -e " ${A}⏳ Limpiando puertos fantasmas y preparando instalación...${N}"
                 liberar_puerto_fantasma "$p_ext" "ninguno"
                 liberar_puerto_fantasma "$p_int" "ninguno"
@@ -1381,7 +1562,7 @@ while True:
         threading.Thread(target=c, args=(cl,), daemon=True).start()
     except: pass
 EOF_PY
-                sed -i "s/PUERTO_AQUI/$p_int/g" /etc/proxy.py
+                sed -i "s/PUERTO_AQUI/$p_int/g; s/'127.0.0.1', 22/'127.0.0.1', $p_ssh_sp/g" /etc/proxy.py
                 echo -e "[Unit]\nDescription=Proxy Python WS\nAfter=network.target\n[Service]\nType=simple\nExecStart=/usr/bin/python3 /etc/proxy.py\nRestart=always\nRestartSec=2\nLimitNOFILE=65535\n[Install]\nWantedBy=multi-user.target" > /etc/systemd/system/proxypy.service
 
                 mkdir -p /etc/stunnel
@@ -1418,7 +1599,7 @@ EOF
                 iptables -I INPUT -p tcp --dport $p_ext -j ACCEPT >/dev/null 2>&1
                 ufw allow $p_ext/tcp >/dev/null 2>&1
 
-                echo -e "\n ${V}¡Módulo SSL->PYTHON Instalado y Activo en el puerto externo $p_ext!   ${N}"
+                echo -e "\n ${V}¡Módulo SSL->PYTHON Instalado y Activo ($p_ext -> $p_int -> $p_ssh_sp)!   ${N}"
                 echo -e "\n ${W}► Presiona Enter para continuar...${N}"; read
                 ;;
             2)
@@ -1461,11 +1642,13 @@ echo -e "${C}----------------------------------------${N}"
 echo -ne " ${W}► Opcion : ${N}"; read op_py
 case $op_py in
 3)
+seleccionar_destino_ssh "22"
+p_ssh_py="$DEST_SSH_SEL"
 echo -e " ${W}► Puerto para el WebSocket (Ej: 80):${N}"
 echo -ne " ${V}► ${N}"; read pt; pt=${pt:-80}
 echo -e " ${A}Liberando el puerto $pt de rastros fantasmas y preparando Python...   ${N}"
 optimizar_sshd_estabilidad
-systemctl stop apache2 nginx dropbear proxypy 2>/dev/null
+systemctl stop apache2 nginx proxypy 2>/dev/null
 liberar_puerto_fantasma "$pt" "python"
 apt-get update -y >/dev/null 2>&1
 apt-get install python3 lsof psmisc -y >/dev/null 2>&1
@@ -1519,12 +1702,12 @@ while True:
         threading.Thread(target=c, args=(cl,), daemon=True).start()
     except: pass
 EOF_PY
-sed -i "s/PUERTO_AQUI/$pt/g" /etc/proxy.py
+sed -i "s/PUERTO_AQUI/$pt/g; s/'127.0.0.1', 22/'127.0.0.1', $p_ssh_py/g" /etc/proxy.py
 echo -e "[Unit]\nDescription=Proxy Python WS\nAfter=network.target\n[Service]\nType=simple\nExecStart=/usr/bin/python3 /etc/proxy.py\nRestart=always\nRestartSec=2\nLimitNOFILE=65535\n[Install]\nWantedBy=multi-user.target" > /etc/systemd/system/proxypy.service
 systemctl daemon-reload; systemctl enable proxypy >/dev/null 2>&1; systemctl restart proxypy
 iptables -I INPUT -p tcp --dport $pt -j ACCEPT >/dev/null 2>&1
 ufw allow $pt/tcp >/dev/null 2>&1
-echo -e " ${V}¡WebSocket PRO Activo y Blindado en el puerto $pt!   ${N}"
+echo -e " ${V}¡WebSocket PRO Activo y Blindado en el puerto $pt -> $p_ssh_py!   ${N}"
 echo -e "\n ${W}► Presiona Enter para continuar...${N}"; read ;;
 4) systemctl stop proxypy >/dev/null 2>&1; pkill -9 -f "/etc/proxy.py" >/dev/null 2>&1; echo -e " ${A}Detenido.   ${N}"; echo -e "\n ${W}► Presiona Enter para continuar...${N}"; read ;;
 5) resetear_python_completo; echo -e "\n ${W}► Presiona Enter para continuar...${N}"; read ;;
@@ -1765,7 +1948,7 @@ case $op_v2 in
 
     UUID_P=$(uuidgen 2>/dev/null || cat /proc/sys/kernel/random/uuid)
 
-    systemctl stop xray apache2 nginx dropbear stunnel4 2>/dev/null
+    systemctl stop xray apache2 nginx stunnel4 2>/dev/null
     liberar_puerto_fantasma "$pt_v2" "v2ray"
     sleep 1
 
@@ -2589,14 +2772,9 @@ menu_bhttp() {
                 if [[ ! "$nuevo_p" =~ ^[0-9]+$ ]] || [ "$nuevo_p" == "22" ]; then
                     echo -e "\n \e[1;31mPuerto inválido o protegido (22).\e[0m"; sleep 2; continue
                 fi
-                echo -e " \e[1;32m[1]\e[0m \e[1;37mOpenSSH (22)\e[0m  \e[1;32m[2]\e[0m \e[1;37mDropbear (445)\e[0m  \e[1;32m[3]\e[0m \e[1;37mOtro\e[0m"
-                echo -ne " \e[1;37m>> Redirigir a [Enter = ${P_DEST:-22}]: \e[0m"; read op_dest
-                case $op_dest in
-                    1) nuevo_d=22 ;;
-                    2) nuevo_d=445 ;;
-                    3) echo -ne " >> Puerto destino: "; read nuevo_d; nuevo_d=${nuevo_d:-22} ;;
-                    *) nuevo_d=${P_DEST:-22}; [ "$nuevo_d" == "N/A" ] && nuevo_d=22 ;;
-                esac
+                local d_def="${P_DEST:-22}"; [ "$d_def" == "N/A" ] && d_def=22
+                seleccionar_destino_ssh "$d_def"
+                nuevo_d="$DEST_SSH_SEL"
 
                 echo -e "\n \e[1;33m⏳ Configurando BHTTP parcheado ${nuevo_p} -> 127.0.0.1:${nuevo_d}...\e[0m"
                 asegurar_swap_vps
@@ -2624,13 +2802,8 @@ menu_bhttp() {
                 if [ -z "$P_EXT" ] || [ "$P_EXT" == "N/A" ]; then
                     echo -e "\n \e[1;31mPrimero instala BHTTP con la opción [1].\e[0m"; sleep 2; continue
                 fi
-                echo -e "\n \e[1;32m[1]\e[0m \e[1;37mOpenSSH (22)\e[0m  \e[1;32m[2]\e[0m \e[1;37mDropbear (445)\e[0m  \e[1;32m[3]\e[0m \e[1;37mOtro\e[0m"
-                echo -ne " \e[1;37m>> Nuevo puerto de redirección: \e[0m"; read op_dest
-                case $op_dest in
-                    2) nuevo_d=445 ;;
-                    3) echo -ne " >> Puerto destino: "; read nuevo_d; nuevo_d=${nuevo_d:-22} ;;
-                    *) nuevo_d=22 ;;
-                esac
+                seleccionar_destino_ssh "22"
+                nuevo_d="$DEST_SSH_SEL"
                 asegurar_servidor_bhttp 0
                 reconstruir_servicio_bhttp "$P_EXT" "$nuevo_d"
                 echo -e "P_EXT=${P_EXT}\nP_DEST=${nuevo_d}" > "$CFG"
@@ -2796,9 +2969,8 @@ iniciar_hcr() {
         echo -ne " ${V}► ${N}"; read p_inj
     done
 
-    echo -e "\n ${W}► Puerto SSH local de destino [Enter para 22]:${N}"
-    echo -ne " ${V}► ${N}"; read p_dest
-    p_dest=${p_dest:-22}
+    seleccionar_destino_ssh "22"
+    p_dest="$DEST_SSH_SEL"
 
     echo -e "\n ${W}Seleccione Modo de Transporte:${N}"
     echo -e " ${W}[1] Plain (TCP Directo - Recomendado)${N}"
@@ -2830,7 +3002,7 @@ iniciar_hcr() {
     sleep 2
 
     if ss -tlnp | grep -q "hcr-server" && ss -tlnp | grep -qE ":${p_inj}\b"; then
-        echo -e "\n ${V}¡ÉXITO! HCR Server activo y corriendo en el puerto $p_inj.${N}"
+        echo -e "\n ${V}¡ÉXITO! HCR Server activo y corriendo en el puerto $p_inj -> $p_dest.${N}"
     else
         echo -e "\n ${R}[!] Error: HCR no levantó en el puerto $p_inj. Revisa con la opción 8.${N}"
     fi
@@ -2911,9 +3083,8 @@ menu_hcr() {
                 asegurar_binario_hcr || { read -p " Presiona Enter..."; continue; }
                 [ -f /etc/hcr/config ] && source /etc/hcr/config 2>/dev/null
                 MODO=${MODO:-Plain}
-                echo -e " ${W}► Nuevo Puerto SSH Destino [Enter para 22]:${N}"
-                echo -ne " ${V}► ${N}"; read nuevo_d
-                P_DEST=${nuevo_d:-22}
+                seleccionar_destino_ssh "${P_DEST:-22}"
+                P_DEST="$DEST_SSH_SEL"
                 echo -e "P_INJ=\"$P_INJ\"\nP_DEST=\"$P_DEST\"\nMODO=\"$MODO\"" > /etc/hcr/config
                 reconstruir_servicio_hcr
                 systemctl restart hcr-server
@@ -3077,9 +3248,8 @@ instalar_slowdns() {
         fi
     fi
 
-    echo -e " ${W}► Puerto local (Ej: 22):${N}"
-    echo -ne " ${V}► ${N}"; read puerto_local
-    puerto_local=${puerto_local:-22}
+    seleccionar_destino_ssh "22"
+    puerto_local="$DEST_SSH_SEL"
 
     echo -e ""
     echo -e " ${W}► Tu Dominio NS:${N}"
@@ -3357,6 +3527,7 @@ menu_protocolos() {
 while true; do
 clear
 P22=$(ep 22); P80=$(es proxypy); PSSL=$(es stunnel4); PPY=$(es proxypy); PUDP=$(es udp-custom); PFB=$(es fail2ban)
+PDB=$(es dropbear)
 PBBR=$([ "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)" == "bbr" ] && echo -e "${V}[ON] ${N}" || echo -e "${R}[OFF]${N}")
 PBAD=$(ss -tlnp | grep -qE ":7300\b" && echo -e "${V}[ON]${N}" || echo -e "${R}[OFF]${N}")
 PV2=$(systemctl is-active --quiet xray && echo -e "${V}[ON]${N}" || echo -e "${R}[OFF]${N}")
@@ -3370,7 +3541,7 @@ PBHTTP=$(systemctl is-active --quiet bhttp && echo -e "${V}[ON]${N}" || echo -e 
 echo -e "${A}🍄 INSTALACION DE PROTOCOLOS ( Script ZeroDay ) 🍄   ${N}"
 echo -e "${C}--------------------------------------------------------${N}"
 echo -e " ${C}[1]${N} ${W}OpenSSH       ${N}$P22    ${C}[11]${N} ${W}PSIPHON SERVER ${R}[OFF]  ${N}"
-echo -e " ${C}[2]${N} ${W}DROPBEAR      ${R}[OFF]${N}   ${C}[12]${N} ${W}TCP DNS        ${A}(#BETA)  ${N}"
+echo -e " ${C}[2]${N} ${W}DROPBEAR      ${N}$PDB   ${C}[12]${N} ${W}TCP DNS        ${A}(#BETA)  ${N}"
 echo -e " ${C}[3]${N} ${W}OPENVPN       ${R}[OFF]${N}   ${C}[13]${N} ${W}WEBMIN         ${R}[OFF]  ${N}"
 echo -e " ${C}[4]${N} ${W}SSL/TLS       ${N}$PSSL    ${C}[14]${N} ${W}SLOWDNS        ${N}$PDNS  ${N}"
 echo -e " ${C}[5]${N} ${W}SHADOWSOCKS-R ${N}$PSSR    ${C}[15]${N} ${W}SSL->PYTHON    ${N}$P15  ${N}"
@@ -3394,6 +3565,7 @@ echo -e " ${C}[37]${N} ${W}HCR [HTTP C.]  ${N}$PHCR ${C}[0]${N}  ${R}[ REGRESAR 
 echo -e "${C}--------------------------------------------------------${N}"
 echo -ne " ${W}► Opcion : ${N}"; read op_inst
 case $op_inst in
+2|02) menu_dropbear ;;
 4|04) menu_ssl ;;
 5|05) menu_ssr ;;
 7|07) menu_py ;;
@@ -3410,7 +3582,7 @@ case $op_inst in
 26) curl -s https://raw.githubusercontent.com/sivel/speedtest-cli/master/speedtest.py | python3 -; echo -e "\n ${W}► Presiona Enter para continuar...${N}"; read ;;
 27) info_sistema; echo -e "\n ${W}► Presiona Enter para continuar...${N}"; read ;;
 30) menu_zona_horaria ;;
-31) optimizar_sshd_estabilidad; systemctl restart ssh 2>/dev/null || systemctl restart sshd 2>/dev/null; systemctl restart stunnel4 proxypy udp-custom fail2ban xray hcr-server slowdns ssr-server xray-reality bhttp >/dev/null 2>&1; echo " Reiniciado   "; echo -e "\n ${W}► Presiona Enter para continuar...${N}"; read ;;
+31) optimizar_sshd_estabilidad; systemctl restart ssh 2>/dev/null || systemctl restart sshd 2>/dev/null; systemctl restart dropbear stunnel4 proxypy udp-custom fail2ban xray hcr-server slowdns ssr-server xray-reality bhttp >/dev/null 2>&1; echo " Reiniciado   "; echo -e "\n ${W}► Presiona Enter para continuar...${N}"; read ;;
 33) ufw allow 22/tcp; ufw allow 80/tcp; ufw allow 443/tcp; ufw allow 444/tcp; ufw allow 8080/tcp; ufw allow 8888/tcp; ufw allow 8443/tcp; ufw allow 53/udp; ufw allow 5300/udp; ufw allow 36712/udp; ufw allow 7200/udp; ufw allow 7300/udp; ufw --force enable; echo " Puertos Abiertos   "; echo -e "\n ${W}► Presiona Enter para continuar...${N}"; read ;;
 34) passwd root; echo -e "\n ${W}► Presiona Enter para continuar...${N}"; read ;;
 36|036) menu_bhttp ;;
