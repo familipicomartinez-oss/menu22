@@ -219,6 +219,7 @@ liberar_puerto_fantasma() {
         if [ "$(cat /etc/dropbear_puerto.conf 2>/dev/null | tr -d ' \n\r')" == "$pt" ]; then
             systemctl stop dropbear >/dev/null 2>&1
             pkill -9 dropbear >/dev/null 2>&1
+            pkill -9 -f "/etc/dropbear/sshd_alt.conf" >/dev/null 2>&1
             rm -f /etc/dropbear_puerto.conf
         fi
     fi
@@ -478,6 +479,49 @@ seleccionar_destino_ssh() {
 }
 
 # ==========================================
+# SINCRONIZAR TÚNELES (SLOWDNS / BHTTP / HCR) AL PUERTO DROPBEAR ACTIVO
+# ==========================================
+sincronizar_tuneles_a_dropbear() {
+    local pt_nuevo="$1"
+    local pt_anterior="$2"
+    [ -z "$pt_nuevo" ] && return 0
+
+    if [ -f /etc/systemd/system/slowdns.service ]; then
+        local pt_dns_act
+        pt_dns_act=$(cat /etc/slowdns/puerto_local.txt 2>/dev/null | tr -d ' \n\r')
+        if [ -z "$pt_anterior" ] || [ "$pt_dns_act" == "$pt_anterior" ] || [ "$pt_dns_act" == "$pt_nuevo" ]; then
+            sed -i "s/127\.0\.0\.1:[0-9]\+/127.0.0.1:${pt_nuevo}/" /etc/systemd/system/slowdns.service
+            echo "$pt_nuevo" > /etc/slowdns/puerto_local.txt
+            systemctl daemon-reload >/dev/null 2>&1
+            systemctl is-active --quiet slowdns && systemctl restart slowdns >/dev/null 2>&1
+        fi
+    fi
+
+    if [ -f /etc/bhttp_btun.conf ]; then
+        local b_ext b_dest
+        source /etc/bhttp_btun.conf 2>/dev/null
+        if [ -n "$b_ext" ] && [ "$b_ext" != "N/A" ]; then
+            if [ -z "$pt_anterior" ] || [ "$b_dest" == "$pt_anterior" ] || [ "$b_dest" == "$pt_nuevo" ]; then
+                reconstruir_servicio_bhttp "$b_ext" "$pt_nuevo"
+                echo -e "P_EXT=${b_ext}\nP_DEST=${pt_nuevo}" > /etc/bhttp_btun.conf
+            fi
+        fi
+    fi
+
+    if [ -f /etc/hcr/config ]; then
+        local h_inj h_dest h_modo
+        source /etc/hcr/config 2>/dev/null
+        if [ -n "$h_inj" ] && [ "$h_inj" != "Sin definir" ]; then
+            if [ -z "$pt_anterior" ] || [ "$h_dest" == "$pt_anterior" ] || [ "$h_dest" == "$pt_nuevo" ]; then
+                echo -e "P_INJ=\"$h_inj\"\nP_DEST=\"$pt_nuevo\"\nMODO=\"${h_modo:-Plain}\"" > /etc/hcr/config
+                reconstruir_servicio_hcr
+                systemctl is-active --quiet hcr-server && systemctl restart hcr-server >/dev/null 2>&1
+            fi
+        fi
+    fi
+}
+
+# ==========================================
 # MÓDULO 2: DROPBEAR SSH ALTERNO (COMPATIBLE DEBIAN/UBUNTU)
 # ==========================================
 menu_dropbear() {
@@ -497,7 +541,7 @@ menu_dropbear() {
         echo -e " ${W}🔹 Puerto Dropbear :${N} ${V}$PT_DB${N}  ${W}| Estado :${N} $EST_DB"
         echo -e " ${W}🔹 OpenSSH Base    :${N} ${A}22 (Intacto para Termius)${N}"
         echo -e "${C}────────────────────────────────────────────────────────${N}"
-        echo -e " ${V}[1]${N} ${W}🟢 Instalar / Cambiar Puerto Dropbear (Ej: 445)   ${N}"
+        echo -e " ${V}[1]${N} ${W}🟢 Instalar / Cambiar Puerto Dropbear (Ej: 445, 888, 25)   ${N}"
         echo -e " ${V}[2]${N} ${W}▶️  Iniciar / Reiniciar Dropbear   ${N}"
         echo -e " ${A}[3]${N} ${W}⏸️  Detener Dropbear   ${N}"
         echo -e " ${R}[4]${N} ${W}🗑️  Desinstalar Dropbear   ${N}"
@@ -507,42 +551,57 @@ menu_dropbear() {
 
         case $op_db in
             1)
-                echo -e "\n ${W}► Puerto para Dropbear (Recomendado: 445, 143) [Default: 445]:${N}"
+                echo -e "\n ${W}► Puerto para Dropbear (Cualquiera distinto de 22, Ej: 445, 888, 88, 25):${N}"
                 echo -ne " ${V}► ${N}"; read pt_nuevo_db
                 pt_nuevo_db=${pt_nuevo_db:-445}
-                if [[ ! "$pt_nuevo_db" =~ ^[0-9]+$ ]] || [ "$pt_nuevo_db" == "22" ]; then
+                if [[ ! "$pt_nuevo_db" =~ ^[0-9]+$ ]] || [ "$pt_nuevo_db" -lt 1 ] || [ "$pt_nuevo_db" -gt 65535 ] || [ "$pt_nuevo_db" == "22" ]; then
                     echo -e "\n ${R}Puerto inválido o protegido (22 queda reservado para OpenSSH).   ${N}"
                     echo -e "\n ${W}► Presiona Enter para continuar...${N}"; read
                     continue
                 fi
 
-                echo -e "\n ${A}⏳ Instalando y configurando Dropbear en el puerto $pt_nuevo_db...   ${N}"
-                DEBIAN_FRONTEND=noninteractive apt-get update -y >/dev/null 2>&1
-                DEBIAN_FRONTEND=noninteractive apt-get install -y dropbear-bin lsof psmisc >/dev/null 2>&1 || \
-                DEBIAN_FRONTEND=noninteractive apt-get install -y dropbear lsof psmisc >/dev/null 2>&1
-
-                local DB_BIN
-                DB_BIN=$(command -v dropbear 2>/dev/null || echo "/usr/sbin/dropbear")
-                if [ ! -x "$DB_BIN" ]; then
-                    echo -e "\n ${R}[!] No se pudo instalar el binario de Dropbear.   ${N}"
-                    echo -e "\n ${W}► Presiona Enter para continuar...${N}"; read
-                    continue
+                echo -e "\n ${A}⏳ Configurando Dropbear SSH Alterno en el puerto $pt_nuevo_db...   ${N}"
+                asegurar_compatibilidad_openssh
+                local SSHD_BIN
+                SSHD_BIN=$(command -v sshd 2>/dev/null || echo "/usr/sbin/sshd")
+                if [ ! -x "$SSHD_BIN" ]; then
+                    DEBIAN_FRONTEND=noninteractive apt-get update -y >/dev/null 2>&1
+                    DEBIAN_FRONTEND=noninteractive apt-get install -y openssh-server lsof psmisc >/dev/null 2>&1
+                    SSHD_BIN=$(command -v sshd 2>/dev/null || echo "/usr/sbin/sshd")
                 fi
+
+                local pt_ant=""
+                [ -n "$PT_DB" ] && [ "$PT_DB" != "N/A" ] && pt_ant="$PT_DB"
 
                 systemctl stop dropbear >/dev/null 2>&1
                 pkill -9 dropbear >/dev/null 2>&1
-                [ -n "$PT_DB" ] && [ "$PT_DB" != "N/A" ] && liberar_puerto_fantasma "$PT_DB" "dropbear"
+                pkill -9 -f "/etc/dropbear/sshd_alt.conf" >/dev/null 2>&1
+                [ -n "$pt_ant" ] && liberar_puerto_fantasma "$pt_ant" "dropbear"
                 liberar_puerto_fantasma "$pt_nuevo_db" "dropbear"
 
-                mkdir -p /etc/dropbear
-                if command -v dropbearkey >/dev/null 2>&1; then
-                    [ -s /etc/dropbear/dropbear_rsa_host_key ] || dropbearkey -t rsa -f /etc/dropbear/dropbear_rsa_host_key >/dev/null 2>&1
-                    [ -s /etc/dropbear/dropbear_ecdsa_host_key ] || dropbearkey -t ecdsa -f /etc/dropbear/dropbear_ecdsa_host_key >/dev/null 2>&1
-                    [ -s /etc/dropbear/dropbear_ed25519_host_key ] || dropbearkey -t ed25519 -f /etc/dropbear/dropbear_ed25519_host_key >/dev/null 2>&1
-                fi
+                mkdir -p /etc/dropbear /run/sshd
+                local BANNER_LINE=""
+                [ -s /etc/issue.net ] && BANNER_LINE="Banner /etc/issue.net"
 
-                local BANNER_OPT=""
-                [ -s /etc/issue.net ] && BANNER_OPT="-b /etc/issue.net"
+                cat << EOF_ALT > /etc/dropbear/sshd_alt.conf
+Port ${pt_nuevo_db}
+PidFile /run/sshd_alt.pid
+Include /etc/ssh/sshd_config.d/01-zeroday-compat.conf
+PasswordAuthentication yes
+PermitRootLogin yes
+TCPKeepAlive yes
+ClientAliveInterval 15
+ClientAliveCountMax 20
+LoginGraceTime 60
+MaxStartups 100:30:200
+MaxSessions 100
+UseDNS no
+${BANNER_LINE}
+EOF_ALT
+
+                if ! "$SSHD_BIN" -t -f /etc/dropbear/sshd_alt.conf >/dev/null 2>&1; then
+                    sed -i '/^Include /d' /etc/dropbear/sshd_alt.conf
+                fi
 
                 cat << EOF_DB > /etc/systemd/system/dropbear.service
 [Unit]
@@ -551,7 +610,8 @@ After=network.target
 
 [Service]
 Type=simple
-ExecStart=${DB_BIN} -F -E -R -p ${pt_nuevo_db} -K 30 -I 0 ${BANNER_OPT}
+ExecStartPre=/bin/mkdir -p /run/sshd
+ExecStart=${SSHD_BIN} -D -f /etc/dropbear/sshd_alt.conf
 Restart=always
 RestartSec=2
 LimitNOFILE=65535
@@ -569,7 +629,8 @@ EOF_DB
                 sleep 2
 
                 if systemctl is-active --quiet dropbear && ss -tlnp | grep -qE ":${pt_nuevo_db}\b"; then
-                    echo -e "\n ${V}✓ ¡Dropbear activo en el puerto $pt_nuevo_db! (OpenSSH 22 intacto).   ${N}"
+                    sincronizar_tuneles_a_dropbear "$pt_nuevo_db" "$pt_ant"
+                    echo -e "\n ${V}✓ ¡Dropbear activo en el puerto $pt_nuevo_db y sincronizado con tus túneles! (OpenSSH 22 intacto).   ${N}"
                 else
                     echo -e "\n ${R}[!] Dropbear no pudo iniciar en el puerto $pt_nuevo_db. Detalles:   ${N}"
                     journalctl -u dropbear -n 8 --no-pager
@@ -582,15 +643,19 @@ EOF_DB
                 else
                     systemctl restart dropbear >/dev/null 2>&1
                     sleep 1
-                    systemctl is-active --quiet dropbear && \
-                    echo -e "\n ${V}✓ Dropbear reiniciado en el puerto $PT_DB.   ${N}" || \
-                    echo -e "\n ${R}[!] Error al iniciar Dropbear.   ${N}"
+                    if systemctl is-active --quiet dropbear; then
+                        sincronizar_tuneles_a_dropbear "$PT_DB" "$PT_DB"
+                        echo -e "\n ${V}✓ Dropbear reiniciado en el puerto $PT_DB.   ${N}"
+                    else
+                        echo -e "\n ${R}[!] Error al iniciar Dropbear.   ${N}"
+                    fi
                 fi
                 echo -e "\n ${W}► Presiona Enter para continuar...${N}"; read
                 ;;
             3)
                 systemctl stop dropbear >/dev/null 2>&1
                 pkill -9 dropbear >/dev/null 2>&1
+                pkill -9 -f "/etc/dropbear/sshd_alt.conf" >/dev/null 2>&1
                 echo -e "\n ${A}⏸️ Dropbear detenido (OpenSSH 22 sigue activo).   ${N}"
                 echo -e "\n ${W}► Presiona Enter para continuar...${N}"; read
                 ;;
@@ -598,10 +663,19 @@ EOF_DB
                 systemctl stop dropbear >/dev/null 2>&1
                 systemctl disable dropbear >/dev/null 2>&1
                 pkill -9 dropbear >/dev/null 2>&1
+                pkill -9 -f "/etc/dropbear/sshd_alt.conf" >/dev/null 2>&1
                 [ -n "$PT_DB" ] && [ "$PT_DB" != "N/A" ] && fuser -k -9 "${PT_DB}/tcp" >/dev/null 2>&1
-                rm -f /etc/systemd/system/dropbear.service /etc/dropbear_puerto.conf
+                rm -f /etc/systemd/system/dropbear.service /etc/dropbear_puerto.conf /etc/dropbear/sshd_alt.conf
                 systemctl daemon-reload
-                echo -e "\n ${R}🗑️ Dropbear desactivado y puerto liberado.   ${N}"
+                if [ -f /etc/slowdns/puerto_local.txt ] && [ "$PT_DB" != "N/A" ]; then
+                    if [ "$(tr -d ' \n\r' < /etc/slowdns/puerto_local.txt)" == "$PT_DB" ]; then
+                        sed -i "s/127\.0\.0\.1:${PT_DB}/127.0.0.1:22/" /etc/systemd/system/slowdns.service 2>/dev/null
+                        echo "22" > /etc/slowdns/puerto_local.txt
+                        systemctl daemon-reload >/dev/null 2>&1
+                        systemctl is-active --quiet slowdns && systemctl restart slowdns >/dev/null 2>&1
+                    fi
+                fi
+                echo -e "\n ${R}🗑️ Dropbear desinstalado y puerto liberado.   ${N}"
                 echo -e "\n ${W}► Presiona Enter para continuar...${N}"; read
                 ;;
             0) break ;;
@@ -832,21 +906,21 @@ if [ -f /etc/dropbear_puerto.conf ]; then
 fi
 
 if [ -f /usr/local/etc/xray/puerto.txt ]; then
-    PT_V2=$(cat /usr/local/etc/xray/puerto.txt | tr -d ' \n\r')
+    PT_V2=$(cat /usr/local/etc/xray/puerto.txt 2>/dev/null | tr -d ' \n\r')
     if [ -n "$PT_V2" ] && ss -tlnp | grep -qE ":${PT_V2}\b"; then
         agregar_puerto "🔹 V2RAY: ${V}$PT_V2${N}"
     fi
 fi
 
 if [ -f /etc/reality/puerto.txt ]; then
-    PT_REAL=$(cat /etc/reality/puerto.txt | tr -d ' \n\r')
+    PT_REAL=$(cat /etc/reality/puerto.txt 2>/dev/null | tr -d ' \n\r')
     if [ -n "$PT_REAL" ] && ss -tlnp | grep -qE ":${PT_REAL}\b"; then
         agregar_puerto "🔹 REALITY: ${A}$PT_REAL${N}"
     fi
 fi
 
 if [ -f /etc/ssr/puerto.txt ]; then
-    PT_SSR=$(cat /etc/ssr/puerto.txt | tr -d ' \n\r')
+    PT_SSR=$(cat /etc/ssr/puerto.txt 2>/dev/null | tr -d ' \n\r')
     if [ -n "$PT_SSR" ] && ss -tlnp | grep -qE ":${PT_SSR}\b"; then
         agregar_puerto "🔹 SSR: ${V}$PT_SSR${N}"
     fi
@@ -1839,7 +1913,7 @@ killall badvpn-udpgw 2>/dev/null
 echo -e " ${A}BadVPN Detenido.   ${N}"; echo -e "\n ${W}► Presiona Enter para continuar...${N}"; read ;;
 3)
 systemctl stop badvpn7300 2>/dev/null
-systemctl stop badvpn7200 2>/dev/null
+systemctl stop badvpn7300 2>/dev/null
 systemctl disable badvpn7300 2>/dev/null
 systemctl disable badvpn7200 2>/dev/null
 rm -f /etc/systemd/system/badvpn*.service /usr/bin/badvpn-udpgw
