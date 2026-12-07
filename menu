@@ -441,6 +441,77 @@ menu_zona_horaria() {
 }
 
 # ==========================================
+# MÓDULO 23: ACELERADOR DE RED TCP BBR NATIVO (SEGURO)
+# ==========================================
+menu_bbr() {
+    while true; do
+        clear
+        local ALGO_ACT QDISC_ACT EST_BBR
+        ALGO_ACT=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "desconocido")
+        QDISC_ACT=$(sysctl -n net.core.default_qdisc 2>/dev/null || echo "desconocido")
+        if [ "$ALGO_ACT" == "bbr" ]; then
+            EST_BBR="${V}[ ACTIVO ]${N}"
+        else
+            EST_BBR="${R}[ INACTIVO ]${N}"
+        fi
+
+        echo -e "${C}================================================${N}"
+        echo -e "       ${A}⚡ ACELERADOR DE RED TCP BBR NATIVO ⚡   ${N}"
+        echo -e "${C}================================================${N}"
+        echo -e " ${W}🔹 Estado BBR      :${N} $EST_BBR"
+        echo -e " ${W}🔹 Algoritmo TCP   :${N} ${V}$ALGO_ACT${N}"
+        echo -e " ${W}🔹 Cola de Red     :${N} ${A}$QDISC_ACT${N}"
+        echo -e " ${W}🔹 Kernel Linux    :${N} ${C}$(uname -r)${N}"
+        echo -e "${C}────────────────────────────────────────────────────────${N}"
+        echo -e " ${V}[1]${N} ${W}🟢 Activar TCP BBR Nativo (Seguro / Sin reiniciar)   ${N}"
+        echo -e " ${A}[2]${N} ${W}⏸️  Desactivar BBR (Volver a CUBIC por defecto)   ${N}"
+        echo -e " ${C}[0]${N} ${W}↩️  Volver al Menú de Protocolos   ${N}"
+        echo -e "${C}================================================${N}"
+        echo -ne " ${W}► Opción : ${N}"; read op_bbr
+
+        case $op_bbr in
+            1)
+                echo -e "\n ${A}⏳ Verificando soporte nativo de BBR en el kernel...   ${N}"
+                modprobe tcp_bbr >/dev/null 2>&1 || true
+                if ! sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null | grep -qw "bbr"; then
+                    echo -e "\n ${R}[!] Este kernel o VPS no soporta TCP BBR nativo. No se aplicaron cambios.   ${N}"
+                    echo -e "\n ${W}► Presiona Enter para continuar...${N}"; read
+                    continue
+                fi
+
+                mkdir -p /etc/sysctl.d /etc/modules-load.d
+                echo "tcp_bbr" > /etc/modules-load.d/99-zeroday-bbr.conf
+                cat << 'EOF_BBR' > /etc/sysctl.d/99-zeroday-bbr.conf
+net.core.default_qdisc=fq
+net.ipv4.tcp_congestion_control=bbr
+EOF_BBR
+                sysctl --system >/dev/null 2>&1
+                sysctl -w net.core.default_qdisc=fq >/dev/null 2>&1
+                sysctl -w net.ipv4.tcp_congestion_control=bbr >/dev/null 2>&1
+
+                if [ "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)" == "bbr" ]; then
+                    echo -e "\n ${V}✓ ¡TCP BBR activado y guardado de forma permanente!   ${N}"
+                    echo -e " ${W}  Algoritmo activo: ${V}$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)${N} ${W}| Cola: ${A}$(sysctl -n net.core.default_qdisc 2>/dev/null)${N}"
+                else
+                    rm -f /etc/sysctl.d/99-zeroday-bbr.conf /etc/modules-load.d/99-zeroday-bbr.conf
+                    echo -e "\n ${R}[!] No se pudo activar BBR en esta VPS. Se revirtió sin afectar la red.   ${N}"
+                fi
+                echo -e "\n ${W}► Presiona Enter para continuar...${N}"; read
+                ;;
+            2)
+                rm -f /etc/sysctl.d/99-zeroday-bbr.conf /etc/modules-load.d/99-zeroday-bbr.conf
+                sysctl -w net.ipv4.tcp_congestion_control=cubic >/dev/null 2>&1 || true
+                sysctl -w net.core.default_qdisc=fq_codel >/dev/null 2>&1 || sysctl -w net.core.default_qdisc=pfifo_fast >/dev/null 2>&1 || true
+                echo -e "\n ${A}⏸️ BBR desactivado. Algoritmo actual: $(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null).   ${N}"
+                echo -e "\n ${W}► Presiona Enter para continuar...${N}"; read
+                ;;
+            0) break ;;
+            *) echo -e " ${R}Opción inválida.${N}"; sleep 1 ;;
+        esac
+    done
+}
+
+# ==========================================
 # MÓDULO 24: GESTOR MANUAL DE FAIL2BAN (ANTI-BOTS SSH)
 # ==========================================
 menu_fail2ban() {
@@ -3285,6 +3356,7 @@ menu_protocolos() {
 while true; do
 clear
 P22=$(ep 22); P80=$(es proxypy); PSSL=$(es stunnel4); PPY=$(es proxypy); PUDP=$(es udp-custom); PFB=$(es fail2ban)
+PBBR=$([ "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)" == "bbr" ] && echo -e "${V}[ON] ${N}" || echo -e "${R}[OFF]${N}")
 PBAD=$(ss -tlnp | grep -qE ":7300\b" && echo -e "${V}[ON]${N}" || echo -e "${R}[OFF]${N}")
 PV2=$(systemctl is-active --quiet xray && echo -e "${V}[ON]${N}" || echo -e "${R}[OFF]${N}")
 PHCR=$(systemctl is-active --quiet hcr-server && ss -tlnp | grep -q "hcr-server" && echo -e "${V}[ON]${N}" || echo -e "${R}[OFF]${N}")
@@ -3310,7 +3382,7 @@ echo -e " "
 echo -e "${A}🍄 INSTALACION DE HERRAMIENTAS Y SERVICIOS 🍄   ${N}"
 echo -e "${C}--------------------------------------------------------${N}"
 echo -e " ${C}[21]${N} ${W}BLOCK TORRENT        ${C}[22]${N} ${W}BadVPN         ${N}$PBAD  "
-echo -e " ${C}[23]${N} ${W}TCP (BBR|Plus) ${R}[OFF]${N} ${C}[24]${N} ${W}FAILBAN        ${N}$PFB  "
+echo -e " ${C}[23]${N} ${W}TCP (BBR|Plus) ${N}$PBBR ${C}[24]${N} ${W}FAILBAN        ${N}$PFB  "
 echo -e " ${C}[25]${N} ${W}ARCHIVO ONLINE ${V}[81]${N}  ${C}[26]${N} ${W}UP|DOWN SpeedTest  ${N}"
 echo -e " ${C}[27]${N} ${W}DETALLES DEL VPS     ${C}[28]${N} ${W}BLOCK ADS      ${R}[OFF]  ${N}"
 echo -e " ${C}[29]${N} ${W}DNS CUSTOM (NETFLIX) ${C}[30]${N} ${W}ZONA HORARIA (RELOJ)  ${N}"
@@ -3332,6 +3404,7 @@ case $op_inst in
 20) menu_limpiador_puertos ;;
 21) iptables -A FORWARD -m string --string "BitTorrent" --algo bm -j DROP; echo " Bloqueado   "; echo -e "\n ${W}► Presiona Enter para continuar...${N}"; read ;;
 22) menu_badvpn ;;
+23) menu_bbr ;;
 24) menu_fail2ban ;;
 26) curl -s https://raw.githubusercontent.com/sivel/speedtest-cli/master/speedtest.py | python3 -; echo -e "\n ${W}► Presiona Enter para continuar...${N}"; read ;;
 27) info_sistema; echo -e "\n ${W}► Presiona Enter para continuar...${N}"; read ;;
