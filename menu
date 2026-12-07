@@ -479,18 +479,18 @@ seleccionar_destino_ssh() {
 }
 
 # ==========================================
-# SINCRONIZAR TÚNELES (SLOWDNS / BHTTP / HCR) AL PUERTO DROPBEAR ACTIVO
+# SINCRONIZAR TÚNELES QUE APUNTABAN AL PUERTO ANTERIOR DE DROPBEAR
 # ==========================================
 sincronizar_tuneles_a_dropbear() {
     local pt_nuevo="$1"
     local pt_anterior="$2"
-    [ -z "$pt_nuevo" ] && return 0
+    [ -z "$pt_nuevo" ] || [ -z "$pt_anterior" ] || [ "$pt_anterior" == "22" ] && return 0
 
     if [ -f /etc/systemd/system/slowdns.service ]; then
         local pt_dns_act
         pt_dns_act=$(cat /etc/slowdns/puerto_local.txt 2>/dev/null | tr -d ' \n\r')
-        if [ -z "$pt_anterior" ] || [ "$pt_dns_act" == "$pt_anterior" ] || [ "$pt_dns_act" == "$pt_nuevo" ]; then
-            sed -i "s/127\.0\.0\.1:[0-9]\+/127.0.0.1:${pt_nuevo}/" /etc/systemd/system/slowdns.service
+        if [ "$pt_dns_act" == "$pt_anterior" ]; then
+            sed -i -E "s/127\.0\.0\.1:[0-9]+/127.0.0.1:${pt_nuevo}/" /etc/systemd/system/slowdns.service
             echo "$pt_nuevo" > /etc/slowdns/puerto_local.txt
             systemctl daemon-reload >/dev/null 2>&1
             systemctl is-active --quiet slowdns && systemctl restart slowdns >/dev/null 2>&1
@@ -498,26 +498,32 @@ sincronizar_tuneles_a_dropbear() {
     fi
 
     if [ -f /etc/bhttp_btun.conf ]; then
-        local b_ext b_dest
+        local P_EXT="" P_DEST=""
         source /etc/bhttp_btun.conf 2>/dev/null
-        if [ -n "$b_ext" ] && [ "$b_ext" != "N/A" ]; then
-            if [ -z "$pt_anterior" ] || [ "$b_dest" == "$pt_anterior" ] || [ "$b_dest" == "$pt_nuevo" ]; then
-                reconstruir_servicio_bhttp "$b_ext" "$pt_nuevo"
-                echo -e "P_EXT=${b_ext}\nP_DEST=${pt_nuevo}" > /etc/bhttp_btun.conf
-            fi
+        if [ -n "$P_EXT" ] && [ "$P_EXT" != "N/A" ] && [ "$P_DEST" == "$pt_anterior" ]; then
+            reconstruir_servicio_bhttp "$P_EXT" "$pt_nuevo"
+            echo -e "P_EXT=${P_EXT}\nP_DEST=${pt_nuevo}" > /etc/bhttp_btun.conf
         fi
     fi
 
     if [ -f /etc/hcr/config ]; then
-        local h_inj h_dest h_modo
+        local P_INJ="" P_DEST="" MODO=""
         source /etc/hcr/config 2>/dev/null
-        if [ -n "$h_inj" ] && [ "$h_inj" != "Sin definir" ]; then
-            if [ -z "$pt_anterior" ] || [ "$h_dest" == "$pt_anterior" ] || [ "$h_dest" == "$pt_nuevo" ]; then
-                echo -e "P_INJ=\"$h_inj\"\nP_DEST=\"$pt_nuevo\"\nMODO=\"${h_modo:-Plain}\"" > /etc/hcr/config
-                reconstruir_servicio_hcr
-                systemctl is-active --quiet hcr-server && systemctl restart hcr-server >/dev/null 2>&1
-            fi
+        if [ -n "$P_INJ" ] && [ "$P_INJ" != "Sin definir" ] && [ "$P_DEST" == "$pt_anterior" ]; then
+            echo -e "P_INJ=\"$P_INJ\"\nP_DEST=\"$pt_nuevo\"\nMODO=\"${MODO:-Plain}\"" > /etc/hcr/config
+            reconstruir_servicio_hcr
+            systemctl is-active --quiet hcr-server && systemctl restart hcr-server >/dev/null 2>&1
         fi
+    fi
+
+    if [ -f /etc/stunnel/stunnel.conf ] && grep -qE "connect[[:space:]]*=[[:space:]]*127\.0\.0\.1:${pt_anterior}\b" /etc/stunnel/stunnel.conf 2>/dev/null; then
+        sed -i -E "s/(connect[[:space:]]*=[[:space:]]*127\.0\.0\.1:)${pt_anterior}\b/\1${pt_nuevo}/g" /etc/stunnel/stunnel.conf
+        systemctl is-active --quiet stunnel4 && systemctl restart stunnel4 >/dev/null 2>&1
+    fi
+
+    if [ -f /etc/proxy.py ] && grep -q "'127.0.0.1', ${pt_anterior})" /etc/proxy.py 2>/dev/null; then
+        sed -i "s/'127.0.0.1', ${pt_anterior})/'127.0.0.1', ${pt_nuevo})/g" /etc/proxy.py
+        systemctl is-active --quiet proxypy && systemctl restart proxypy >/dev/null 2>&1
     fi
 }
 
@@ -630,7 +636,7 @@ EOF_DB
 
                 if systemctl is-active --quiet dropbear && ss -tlnp | grep -qE ":${pt_nuevo_db}\b"; then
                     sincronizar_tuneles_a_dropbear "$pt_nuevo_db" "$pt_ant"
-                    echo -e "\n ${V}✓ ¡Dropbear activo en el puerto $pt_nuevo_db y sincronizado con tus túneles! (OpenSSH 22 intacto).   ${N}"
+                    echo -e "\n ${V}✓ ¡Dropbear activo en el puerto $pt_nuevo_db! (OpenSSH 22 intacto).   ${N}"
                 else
                     echo -e "\n ${R}[!] Dropbear no pudo iniciar en el puerto $pt_nuevo_db. Detalles:   ${N}"
                     journalctl -u dropbear -n 8 --no-pager
@@ -644,7 +650,6 @@ EOF_DB
                     systemctl restart dropbear >/dev/null 2>&1
                     sleep 1
                     if systemctl is-active --quiet dropbear; then
-                        sincronizar_tuneles_a_dropbear "$PT_DB" "$PT_DB"
                         echo -e "\n ${V}✓ Dropbear reiniciado en el puerto $PT_DB.   ${N}"
                     else
                         echo -e "\n ${R}[!] Error al iniciar Dropbear.   ${N}"
@@ -667,14 +672,7 @@ EOF_DB
                 [ -n "$PT_DB" ] && [ "$PT_DB" != "N/A" ] && fuser -k -9 "${PT_DB}/tcp" >/dev/null 2>&1
                 rm -f /etc/systemd/system/dropbear.service /etc/dropbear_puerto.conf /etc/dropbear/sshd_alt.conf
                 systemctl daemon-reload
-                if [ -f /etc/slowdns/puerto_local.txt ] && [ "$PT_DB" != "N/A" ]; then
-                    if [ "$(tr -d ' \n\r' < /etc/slowdns/puerto_local.txt)" == "$PT_DB" ]; then
-                        sed -i "s/127\.0\.0\.1:${PT_DB}/127.0.0.1:22/" /etc/systemd/system/slowdns.service 2>/dev/null
-                        echo "22" > /etc/slowdns/puerto_local.txt
-                        systemctl daemon-reload >/dev/null 2>&1
-                        systemctl is-active --quiet slowdns && systemctl restart slowdns >/dev/null 2>&1
-                    fi
-                fi
+                [ -n "$PT_DB" ] && [ "$PT_DB" != "N/A" ] && sincronizar_tuneles_a_dropbear "22" "$PT_DB"
                 echo -e "\n ${R}🗑️ Dropbear desinstalado y puerto liberado.   ${N}"
                 echo -e "\n ${W}► Presiona Enter para continuar...${N}"; read
                 ;;
@@ -1913,7 +1911,7 @@ killall badvpn-udpgw 2>/dev/null
 echo -e " ${A}BadVPN Detenido.   ${N}"; echo -e "\n ${W}► Presiona Enter para continuar...${N}"; read ;;
 3)
 systemctl stop badvpn7300 2>/dev/null
-systemctl stop badvpn7300 2>/dev/null
+systemctl stop badvpn7200 2>/dev/null
 systemctl disable badvpn7300 2>/dev/null
 systemctl disable badvpn7200 2>/dev/null
 rm -f /etc/systemd/system/badvpn*.service /usr/bin/badvpn-udpgw
@@ -3259,6 +3257,7 @@ while true; do
     echo -e " ${A}[2]${N} ${W}👁️ Ver Información / Llaves   ${N}"
     echo -e " ${C}[3]${N} ${W}🔄 Reiniciar SlowDns   ${N}"
     echo -e " ${R}[4]${N} ${W}🗑️ Remover SlowDns   ${N}"
+    echo -e " ${V}[5]${N} ${W}🎯 Cambiar Puerto Interno (Sin perder llaves)   ${N}"
     echo -e " ${C}[0]${N} ${W}↩️ REGRESAR   ${N}"
     echo -e "${C}------------------------------------------------${N}"
     echo -ne " ${W}► Opcion : ${N}"; read op_dns
@@ -3295,6 +3294,26 @@ while true; do
                 echo -e " ${V}SlowDNS desinstalado por completo.   ${N}"
             else
                 echo -e "\n ${A}Operación cancelada.   ${N}"
+            fi
+            echo -e "\n ${W}► Presiona Enter para continuar...${N}"; read
+            ;;
+        5)
+            if [ ! -f /etc/systemd/system/slowdns.service ]; then
+                echo -e "\n ${R}[!] SlowDNS no está instalado todavía.   ${N}"
+            else
+                local pt_act_dns
+                pt_act_dns=$(cat /etc/slowdns/puerto_local.txt 2>/dev/null | tr -d ' \n\r')
+                seleccionar_destino_ssh "${pt_act_dns:-22}"
+                sed -i -E "s/127\.0\.0\.1:[0-9]+/127.0.0.1:${DEST_SSH_SEL}/" /etc/systemd/system/slowdns.service
+                echo "$DEST_SSH_SEL" > /etc/slowdns/puerto_local.txt
+                systemctl daemon-reload
+                systemctl restart slowdns 2>/dev/null
+                sleep 1
+                if systemctl is-active --quiet slowdns; then
+                    echo -e "\n ${V}✓ ¡SlowDNS ahora apunta al puerto interno $DEST_SSH_SEL (llaves intactas)!   ${N}"
+                else
+                    echo -e "\n ${R}[!] Error al reiniciar SlowDNS.   ${N}"
+                fi
             fi
             echo -e "\n ${W}► Presiona Enter para continuar...${N}"; read
             ;;
@@ -3550,6 +3569,12 @@ EOF
 
     systemctl reload ssh > /dev/null 2>&1 || systemctl restart ssh > /dev/null 2>&1
     systemctl reload sshd > /dev/null 2>&1 || systemctl restart sshd > /dev/null 2>&1
+
+    if [ -f /etc/dropbear/sshd_alt.conf ]; then
+        sed -i '/^Banner /d' /etc/dropbear/sshd_alt.conf
+        echo "Banner /etc/issue.net" >> /etc/dropbear/sshd_alt.conf
+        systemctl is-active --quiet dropbear && systemctl restart dropbear >/dev/null 2>&1
+    fi
 
     echo ""
     echo -e " ${V}¡Banner configurado con éxito!   ${N}"
